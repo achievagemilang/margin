@@ -17,6 +17,7 @@ export interface RetrievedChunk {
   chunkIndex: number;
   locator: string;
   content: string;
+  metadata: Record<string, unknown>;
   cosineSimilarity: number;
   ftsScore: number;
   rrfScore: number;
@@ -56,6 +57,7 @@ interface RawChunkRow {
   chunk_index: number;
   locator: string;
   content: string;
+  metadata: Record<string, unknown> | null;
   cosine_similarity: number | string;
   fts_score: number | string;
   rrf_score: number | string;
@@ -120,6 +122,7 @@ function mapRow(row: RawChunkRow): RetrievedChunk {
     chunkIndex: Number(row.chunk_index),
     locator: row.locator,
     content: row.content,
+    metadata: row.metadata && typeof row.metadata === "object" ? row.metadata : {},
     cosineSimilarity: Number(row.cosine_similarity),
     ftsScore: Number(row.fts_score),
     rrfScore: Number(row.rrf_score),
@@ -268,6 +271,7 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
           c.chunk_index,
           c.locator,
           c.content,
+          c.metadata,
           (1.0 - (c.embedding <=> $1::vector(768))) AS cosine_similarity,
           fused.fts_score,
           fused.rrf_score
@@ -317,6 +321,7 @@ export async function vectorSearch(params: VectorSearchParams): Promise<Retrieve
             chunk_index,
             locator,
             content,
+            metadata,
             (1.0 - (embedding <=> $1::vector(768))) AS cosine_similarity,
             ROW_NUMBER() OVER (ORDER BY embedding <=> $1::vector(768) ASC) AS v_rank
           FROM chunks
@@ -333,6 +338,7 @@ export async function vectorSearch(params: VectorSearchParams): Promise<Retrieve
           chunk_index,
           locator,
           content,
+          metadata,
           cosine_similarity,
           0.0 AS fts_score,
           (1.0 / (60.0 + v_rank)) AS rrf_score
@@ -374,6 +380,7 @@ export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk
         c.chunk_index,
         c.locator,
         c.content,
+        c.metadata,
         ts_rank_cd(c.fts, fq.q) AS fts_score,
         ROW_NUMBER() OVER (
           ORDER BY ts_rank_cd(c.fts, fq.q) DESC
@@ -395,6 +402,7 @@ export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk
       chunk_index,
       locator,
       content,
+      metadata,
       0.0 AS cosine_similarity,
       fts_score,
       (1.0 / (60.0 + f_rank)) AS rrf_score

@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS sources (
   source_type TEXT NOT NULL CHECK (source_type IN ('markdown', 'pdf', 'youtube', 'github')),
   source_url TEXT,
   content_hash TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'ready', 'failed')),
+  status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'FETCHING', 'CHUNKING', 'EMBEDDING', 'INDEXED', 'FAILED')),
   chunks_total INTEGER NOT NULL DEFAULT 0,
   chunks_embedded INTEGER NOT NULL DEFAULT 0,
   chunks_skipped INTEGER NOT NULL DEFAULT 0,
@@ -27,6 +27,22 @@ CREATE INDEX IF NOT EXISTS idx_sources_workspace_access
 CREATE INDEX IF NOT EXISTS idx_sources_workspace_type
   ON sources (workspace_id, source_type);
 
+CREATE INDEX IF NOT EXISTS idx_sources_workspace_type_title
+  ON sources (workspace_id, source_type, title);
+
+CREATE INDEX IF NOT EXISTS idx_sources_workspace_type_url
+  ON sources (workspace_id, source_type, source_url);
+
+-- 1b. source_ingestion_payloads (Claim-Check staging for async workflows)
+CREATE TABLE IF NOT EXISTS source_ingestion_payloads (
+  source_id UUID PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+  raw_text TEXT,
+  raw_bytes BYTEA,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- 2. chunks
 CREATE TABLE IF NOT EXISTS chunks (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -37,6 +53,7 @@ CREATE TABLE IF NOT EXISTS chunks (
   locator TEXT NOT NULL,
   content TEXT NOT NULL,
   content_hash TEXT NOT NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
   embedding VECTOR(768) NOT NULL,
   embedding_model TEXT NOT NULL DEFAULT 'gemini-embedding-2',
   fts TSVECTOR GENERATED ALWAYS AS (

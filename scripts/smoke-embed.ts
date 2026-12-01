@@ -91,13 +91,13 @@ async function ingestIdempotently(doc: SampleDoc): Promise<{
       INSERT INTO sources (
         id, workspace_id, access_level, title, source_type, content_hash, status
       )
-      VALUES ($1, $2, $3, $4, 'markdown', $5, 'processing')
+      VALUES ($1, $2, $3, $4, 'markdown', $5, 'EMBEDDING')
       ON CONFLICT (id) DO UPDATE SET
         workspace_id = EXCLUDED.workspace_id,
         access_level = EXCLUDED.access_level,
         title = EXCLUDED.title,
         content_hash = EXCLUDED.content_hash,
-        status = 'processing',
+        status = 'EMBEDDING',
         error_message = NULL,
         updated_at = now()
     `,
@@ -163,7 +163,7 @@ async function ingestIdempotently(doc: SampleDoc): Promise<{
   await query(
     `
       UPDATE sources
-      SET status = 'ready',
+      SET status = 'INDEXED',
           chunks_total = $2,
           chunks_embedded = $3,
           chunks_skipped = $4,

@@ -18,7 +18,7 @@ Margin is a cited, permission-isolated knowledge workspace built for Forward Dep
 ### Screen 2: Knowledge Library & Ingestion (`/sources`)
 - **Source Upload & Connectors:** Supports Markdown uploads, PDF uploads (`unpdf`), YouTube transcript ingestion, and GitHub webhook sync.
 - **Access Tagging:** Explicit `public` or `private` classification per source within the active `workspace_id`.
-- **Idempotent Re-Ingestion Status:** Displays `status` (`pending` | `processing` | `ready` | `failed`), `chunks_total`, `chunks_embedded`, `chunks_skipped` (SHA-256 diff savings), and `error_message` for Upstash Workflow checkpointed jobs.
+- **Idempotent Re-Ingestion Status:** Displays `status` (`PENDING` | `FETCHING` | `CHUNKING` | `EMBEDDING` | `INDEXED` | `FAILED`), `chunks_total`, `chunks_embedded`, `chunks_skipped` (SHA-256 diff savings), and `error_message` for Upstash Workflow checkpointed jobs. Structured citation metadata (`{ page }` for PDFs, `{ startSeconds, endSeconds, timestampParam }` for YouTube) is stored in `chunks.metadata`.
 
 ### Screen 3: Governance, Approvals & Observability (`/ops`)
 - **HITL Approval Queue:** Lists `decision_memos` in `PENDING_APPROVAL`, `APPROVED`, and `REJECTED` states with cited chunks and reviewer metadata. Approving/rejecting appends an immutable event to `audit_logs`.
