@@ -50,10 +50,9 @@ Margin is a cited, permission-isolated knowledge workspace built for Forward Dep
 #### Agent Tool Contracts
 | Tool Name | Read / Write | Zod Input Schema (LLM-visible) | Server-Injected Context | Behavior & Constraints |
 | :--- | :--- | :--- | :--- | :--- |
-| `search_knowledge` | Read | `{ query: string (min 1, max 500), mode?: 'hybrid' \| 'vector' \| 'fts', limit?: number (1..10) }` | `workspaceId`, `allowedAccessLevels` | Runs SQL-isolated retrieval; returns chunk snippets wrapped in untrusted-data delimiters with `chunk_id`, `locator`, `cosine_similarity`, `rrf_score`. |
-| `get_source_context` | Read | `{ source_id: string (uuid), around_chunk_index: number (int >= 0), window?: number (1..3) }` | `workspaceId`, `allowedAccessLevels` | Fetches neighboring chunks from the same source, re-enforcing `workspace_id` and `access_level = ANY($allowed)` in SQL. |
-| `list_recent_sources` | Read | `{ source_type?: 'markdown' \| 'pdf' \| 'youtube' \| 'github', limit?: number (1..20) }` | `workspaceId`, `allowedAccessLevels` | Lists accessible source titles/metadata for discovery/multi-hop routing. |
-| `create_decision_memo` | Write (HITL) | `{ title: string (min 3, max 160), summary: string (min 10, max 4000), action_items: string[] (min 1, max 20), cited_chunk_ids: string[] (uuid[], min 1) }` | `workspaceId`, `traceId`, `actor` | Verifies every `cited_chunk_ids` belongs to `workspaceId` & `allowedAccessLevels`, inserts `decision_memos` with `status = 'PENDING_APPROVAL'`, and records an `audit_logs` proposal event. Never auto-approves. |
+| `search_library` | Read | `{ query: string (min 1, max 500), source_type?: 'markdown' \| 'pdf' \| 'youtube' \| 'github' }` | `workspaceId`, `allowedAccessLevels`, `retrievalMode` | Runs SQL-isolated retrieval using the active `retrievalMode` (`hybrid` \| `vector` \| `fts`); returns chunk snippets wrapped in untrusted-data delimiters with `chunk_id`, `source_id`, `chunk_index`, `locator`, `cosine_similarity`, `rrf_score`, and `low_confidence` flag so the agent can reformulate once before recover-then-refuse. |
+| `read_adjacent_chunks` | Read | `{ source_id: string (uuid), chunk_index: number (int >= 0) }` | `workspaceId`, `allowedAccessLevels` | Calls ACL-filtered `getAdjacentChunks` (±1 neighboring chunks around `chunk_index`) from the same source, re-enforcing `workspace_id` and `access_level = ANY($allowed)` in SQL. |
+| `create_decision_memo` | Write (HITL) | `{ title: string (min 3, max 160), summary: string (min 10, max 4000), action_items: string[] (min 1, max 20), cited_chunk_ids: string[] (uuid[], min 1, max 20) }` | `workspaceId`, `traceId`, `actor`, `runRetrievedChunks`, `hasPrivateChunkInRun` | Gated on passing `evaluateRefusalGate` for the current run, capped at 1 memo per run, verifies every `cited_chunk_id` was retrieved during this run, sets `access_level = 'private'` if any chunk retrieved in the run was `private` (run-level taint tracking), inserts `decision_memos` with `status = 'PENDING_APPROVAL'`, and appends a `memo.proposed` event to `audit_logs`. Never auto-approves. |
 
 ---
 
@@ -98,3 +97,14 @@ Margin is a cited, permission-isolated knowledge workspace built for Forward Dep
 - **Embedding Input vs. Stored Content:**
   - `embedDocument(locator + "\n\n" + content)` injects heading context into the 768-dim vector while storing clean `content` in `chunks.content` for the Evidence Drawer.
   - `chunks.fts` uses `setweight(to_tsvector('english', coalesce(locator, '')), 'A') || setweight(to_tsvector('english', content), 'B')`.
+
+---
+
+## 6. Operational Callouts & Eval Watchlist
+
+Track these operational invariants across Days 4–6 before shipping:
+
+| Callout | Target Timing | Status & Action Plan |
+| :--- | :--- | :--- |
+| **1. `REFUSAL_SIMILARITY_THRESHOLD` (`0.45` default) calibration** | **Day 6** (after v1 eval + pilot) | Keep code default at `0.45` prior to Day 6 golden evals. Day 3 empirical probe on 768-dim `gemini-embedding-2` observed ~`0.82` cosine for in-scope queries vs. `0.475–0.541` for unrelated English queries (`scripts/test-ask.ts` uses `0.60` locally for synthetic refusal testing). Do **not** prematurely bump the app default based on a single synthetic query — measure paraphrased in-scope false-refusal rate vs. out-of-scope pass rate in v1 eval first to preserve a clean v1 → v2 hill-climb proof. |
+| **2. `gemini-3.8-flash` upstream `503 UNAVAILABLE` high-demand spikes** | **Hardened in Day 3** (monitor in Day 6 evals) | Agent Mode retries transient `429`/`503`/timeout failures with bounded jittered backoff (`withGeminiRetry`), then performs a sticky per-run graceful fallback to `GEMINI_AGENT_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`, toggleable via `GEMINI_AGENT_FALLBACK_ENABLED=true`). Cross-model `thought` / `thoughtSignature` parts are stripped on handoff, `cost_usd` is summed per actual model used, and SSE `done` emits `modelUsed` + `fallbackUsed`. In Day 6 `scripts/run-eval.ts`, report the `fallbackUsed` count so eval matrices distinguish native `gemini-3.8-flash` runs from fallback-assisted runs. |

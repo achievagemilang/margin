@@ -3,6 +3,7 @@ import { query, withTransaction } from "./db";
 
 export type AccessLevel = "public" | "private";
 export type RetrievalMode = "hybrid" | "vector" | "fts";
+export type SourceType = "markdown" | "pdf" | "youtube" | "github";
 
 export interface RetrievalAuthContext {
   workspaceId: string;
@@ -12,6 +13,9 @@ export interface RetrievalAuthContext {
 export interface RetrievedChunk {
   id: string;
   sourceId: string;
+  sourceTitle: string;
+  sourceType: SourceType;
+  sourceUrl: string | null;
   workspaceId: string;
   accessLevel: AccessLevel;
   chunkIndex: number;
@@ -35,23 +39,36 @@ export interface RefusalDecision {
 export interface HybridSearchParams extends RetrievalAuthContext {
   queryText: string;
   queryEmbedding: readonly number[];
+  sourceType?: SourceType;
   limit?: number;
   candidatePool?: number;
 }
 
 export interface VectorSearchParams extends RetrievalAuthContext {
   queryEmbedding: readonly number[];
+  sourceType?: SourceType;
   limit?: number;
 }
 
 export interface FtsSearchParams extends RetrievalAuthContext {
   queryText: string;
+  queryEmbedding?: readonly number[];
+  sourceType?: SourceType;
   limit?: number;
+}
+
+export interface AdjacentChunksParams extends RetrievalAuthContext {
+  sourceId: string;
+  chunkIndex: number;
+  window?: number;
 }
 
 interface RawChunkRow {
   id: string;
   source_id: string;
+  source_title: string;
+  source_type: SourceType;
+  source_url: string | null;
   workspace_id: string;
   access_level: AccessLevel;
   chunk_index: number;
@@ -64,6 +81,7 @@ interface RawChunkRow {
 }
 
 const VALID_ACCESS_LEVELS = new Set<string>(["public", "private"]);
+const VALID_SOURCE_TYPES = new Set<string>(["markdown", "pdf", "youtube", "github"]);
 const DEFAULT_REFUSAL_SIMILARITY_THRESHOLD = 0.45;
 const DEFAULT_REFUSAL_FTS_MIN_SCORE = 0.25;
 const FTS_OVERRIDE_COSINE_FLOOR = 0.3;
@@ -99,6 +117,16 @@ function assertValidAuthContext(ctx: RetrievalAuthContext): {
   return { workspaceId, allowedAccessLevels: deduped };
 }
 
+function assertOptionalSourceType(sourceType?: SourceType): SourceType | null {
+  if (sourceType === undefined) {
+    return null;
+  }
+  if (!VALID_SOURCE_TYPES.has(sourceType)) {
+    throw new Error(`Invalid sourceType filter: ${String(sourceType)}`);
+  }
+  return sourceType;
+}
+
 export function toPgVectorLiteral(embedding: readonly number[]): string {
   if (embedding.length !== EMBEDDING_DIMENSIONS) {
     throw new Error(
@@ -117,6 +145,9 @@ function mapRow(row: RawChunkRow): RetrievedChunk {
   return {
     id: row.id,
     sourceId: row.source_id,
+    sourceTitle: row.source_title,
+    sourceType: row.source_type,
+    sourceUrl: row.source_url,
     workspaceId: row.workspace_id,
     accessLevel: row.access_level,
     chunkIndex: Number(row.chunk_index),
@@ -209,11 +240,13 @@ export function evaluateRefusalGate(chunks: readonly RetrievedChunk[]): RefusalD
 
 /**
  * Hybrid vector + FTS retrieval with pre-ranking SQL ACL filtering in BOTH CTEs,
- * pgvector 0.8+ `hnsw.iterative_scan = 'relaxed_order'`, RRF (k = 60), and true
+ * pgvector 0.8+ `hnsw.iterative_scan = 'relaxed_order'`, RRF (k = 60), deterministic
+ * tie-breaking (`rrf_score DESC, cosine_similarity DESC, id ASC`), and true
  * outer-query `1 - (c.embedding <=> $1::vector(768))` cosine similarity for every returned row.
  */
 export async function hybridSearch(params: HybridSearchParams): Promise<RetrievedChunk[]> {
   const { workspaceId, allowedAccessLevels } = assertValidAuthContext(params);
+  const sourceType = assertOptionalSourceType(params.sourceType);
   const vectorLiteral = toPgVectorLiteral(params.queryEmbedding);
   const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 5)));
   const candidatePool = Math.max(limit, Math.min(40, Math.floor(params.candidatePool ?? 20)));
@@ -222,18 +255,30 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
     async (client) => {
       await client.query("SET LOCAL hnsw.iterative_scan = 'relaxed_order'");
 
+      const sourceFilterClause = sourceType
+        ? `AND EXISTS (
+              SELECT 1
+              FROM sources s_filter
+              WHERE s_filter.id = c.source_id
+                AND s_filter.workspace_id = $3
+                AND s_filter.access_level = ANY($4::text[])
+                AND s_filter.source_type = $7
+            )`
+        : "";
+
       const sql = `
         WITH fts_query AS (
           SELECT NULLIF(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery AS q
         ),
         vector_candidates AS (
           SELECT
-            id,
-            ROW_NUMBER() OVER (ORDER BY embedding <=> $1::vector(768) ASC) AS v_rank
-          FROM chunks
-          WHERE workspace_id = $3
-            AND access_level = ANY($4::text[])
-          ORDER BY embedding <=> $1::vector(768) ASC
+            c.id,
+            ROW_NUMBER() OVER (ORDER BY c.embedding <=> $1::vector(768) ASC, c.id ASC) AS v_rank
+          FROM chunks c
+          WHERE c.workspace_id = $3
+            AND c.access_level = ANY($4::text[])
+            ${sourceFilterClause}
+          ORDER BY c.embedding <=> $1::vector(768) ASC, c.id ASC
           LIMIT $5
         ),
         fts_candidates AS (
@@ -241,7 +286,7 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
             c.id,
             ts_rank_cd(c.fts, fq.q) AS fts_score,
             ROW_NUMBER() OVER (
-              ORDER BY ts_rank_cd(c.fts, fq.q) DESC
+              ORDER BY ts_rank_cd(c.fts, fq.q) DESC, c.id ASC
             ) AS f_rank
           FROM chunks c
           CROSS JOIN fts_query fq
@@ -249,7 +294,8 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
             AND c.workspace_id = $3
             AND c.access_level = ANY($4::text[])
             AND c.fts @@ fq.q
-          ORDER BY fts_score DESC
+            ${sourceFilterClause}
+          ORDER BY fts_score DESC, c.id ASC
           LIMIT $5
         ),
         fused AS (
@@ -266,6 +312,9 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
         SELECT
           c.id,
           c.source_id,
+          s.title AS source_title,
+          s.source_type,
+          s.source_url,
           c.workspace_id,
           c.access_level,
           c.chunk_index,
@@ -277,21 +326,28 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
           fused.rrf_score
         FROM fused
         INNER JOIN chunks c ON c.id = fused.id
+        INNER JOIN sources s ON s.id = c.source_id
         WHERE c.workspace_id = $3
           AND c.access_level = ANY($4::text[])
-        ORDER BY fused.rrf_score DESC, cosine_similarity DESC
+          AND s.workspace_id = $3
+          AND s.access_level = ANY($4::text[])
+        ORDER BY fused.rrf_score DESC, cosine_similarity DESC, c.id ASC
         LIMIT $6
       `;
 
-      const result = await client.query<RawChunkRow>(sql, [
+      const queryParams: unknown[] = [
         vectorLiteral,
         params.queryText,
         workspaceId,
         allowedAccessLevels,
         candidatePool,
         limit,
-      ]);
+      ];
+      if (sourceType) {
+        queryParams.push(sourceType);
+      }
 
+      const result = await client.query<RawChunkRow>(sql, queryParams);
       return result.rows.map(mapRow);
     },
     { readOnly: true },
@@ -304,6 +360,7 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
  */
 export async function vectorSearch(params: VectorSearchParams): Promise<RetrievedChunk[]> {
   const { workspaceId, allowedAccessLevels } = assertValidAuthContext(params);
+  const sourceType = assertOptionalSourceType(params.sourceType);
   const vectorLiteral = toPgVectorLiteral(params.queryEmbedding);
   const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 5)));
 
@@ -311,48 +368,65 @@ export async function vectorSearch(params: VectorSearchParams): Promise<Retrieve
     async (client) => {
       await client.query("SET LOCAL hnsw.iterative_scan = 'relaxed_order'");
 
+      const sourceFilterClause = sourceType
+        ? `AND EXISTS (
+              SELECT 1
+              FROM sources s_filter
+              WHERE s_filter.id = c.source_id
+                AND s_filter.workspace_id = $2
+                AND s_filter.access_level = ANY($3::text[])
+                AND s_filter.source_type = $5
+            )`
+        : "";
+
       const sql = `
         WITH ranked AS (
           SELECT
-            id,
-            source_id,
-            workspace_id,
-            access_level,
-            chunk_index,
-            locator,
-            content,
-            metadata,
-            (1.0 - (embedding <=> $1::vector(768))) AS cosine_similarity,
-            ROW_NUMBER() OVER (ORDER BY embedding <=> $1::vector(768) ASC) AS v_rank
-          FROM chunks
-          WHERE workspace_id = $2
-            AND access_level = ANY($3::text[])
-          ORDER BY embedding <=> $1::vector(768) ASC
+            c.id,
+            c.source_id,
+            c.workspace_id,
+            c.access_level,
+            c.chunk_index,
+            c.locator,
+            c.content,
+            c.metadata,
+            (1.0 - (c.embedding <=> $1::vector(768))) AS cosine_similarity,
+            ROW_NUMBER() OVER (ORDER BY c.embedding <=> $1::vector(768) ASC, c.id ASC) AS v_rank
+          FROM chunks c
+          WHERE c.workspace_id = $2
+            AND c.access_level = ANY($3::text[])
+            ${sourceFilterClause}
+          ORDER BY c.embedding <=> $1::vector(768) ASC, c.id ASC
           LIMIT $4
         )
         SELECT
-          id,
-          source_id,
-          workspace_id,
-          access_level,
-          chunk_index,
-          locator,
-          content,
-          metadata,
-          cosine_similarity,
+          r.id,
+          r.source_id,
+          s.title AS source_title,
+          s.source_type,
+          s.source_url,
+          r.workspace_id,
+          r.access_level,
+          r.chunk_index,
+          r.locator,
+          r.content,
+          r.metadata,
+          r.cosine_similarity,
           0.0 AS fts_score,
-          (1.0 / (60.0 + v_rank)) AS rrf_score
-        FROM ranked
-        ORDER BY cosine_similarity DESC
+          (1.0 / (60.0 + r.v_rank)) AS rrf_score
+        FROM ranked r
+        INNER JOIN sources s ON s.id = r.source_id
+        WHERE s.workspace_id = $2
+          AND s.access_level = ANY($3::text[])
+        ORDER BY r.cosine_similarity DESC, r.id ASC
       `;
 
-      const result = await client.query<RawChunkRow>(sql, [
-        vectorLiteral,
-        workspaceId,
-        allowedAccessLevels,
-        limit,
-      ]);
+      const queryParams: unknown[] = [vectorLiteral, workspaceId, allowedAccessLevels, limit];
+      if (sourceType) {
+        queryParams.push(sourceType);
+      }
 
+      const result = await client.query<RawChunkRow>(sql, queryParams);
       return result.rows.map(mapRow);
     },
     { readOnly: true },
@@ -362,10 +436,39 @@ export async function vectorSearch(params: VectorSearchParams): Promise<Retrieve
 /**
  * Pure PostgreSQL full-text search using OR-lexeme `plainto_tsquery('english', $1)`
  * with pre-ranking SQL ACL filtering.
+ * When `queryEmbedding` is supplied, computes true cosine similarity on matched FTS rows
+ * so the Pre-LLM refusal gate applies uniformly across hybrid, vector, and fts modes.
  */
 export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk[]> {
   const { workspaceId, allowedAccessLevels } = assertValidAuthContext(params);
+  const sourceType = assertOptionalSourceType(params.sourceType);
   const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 5)));
+  const vectorLiteral = params.queryEmbedding ? toPgVectorLiteral(params.queryEmbedding) : null;
+
+  const queryParams: unknown[] = [params.queryText, workspaceId, allowedAccessLevels, limit];
+
+  let vectorParamPlaceholder: string | null = null;
+  if (vectorLiteral) {
+    queryParams.push(vectorLiteral);
+    vectorParamPlaceholder = `$${queryParams.length}::vector(768)`;
+  }
+
+  let sourceFilterClause = "";
+  if (sourceType) {
+    queryParams.push(sourceType);
+    sourceFilterClause = `AND EXISTS (
+      SELECT 1
+      FROM sources s_filter
+      WHERE s_filter.id = c.source_id
+        AND s_filter.workspace_id = $2
+        AND s_filter.access_level = ANY($3::text[])
+        AND s_filter.source_type = $${queryParams.length}
+    )`;
+  }
+
+  const cosineExpr = vectorParamPlaceholder
+    ? `(1.0 - (c.embedding <=> ${vectorParamPlaceholder}))`
+    : "0.0";
 
   const sql = `
     WITH fts_query AS (
@@ -381,9 +484,10 @@ export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk
         c.locator,
         c.content,
         c.metadata,
+        ${cosineExpr} AS cosine_similarity,
         ts_rank_cd(c.fts, fq.q) AS fts_score,
         ROW_NUMBER() OVER (
-          ORDER BY ts_rank_cd(c.fts, fq.q) DESC
+          ORDER BY ts_rank_cd(c.fts, fq.q) DESC, c.id ASC
         ) AS f_rank
       FROM chunks c
       CROSS JOIN fts_query fq
@@ -391,30 +495,91 @@ export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk
         AND c.workspace_id = $2
         AND c.access_level = ANY($3::text[])
         AND c.fts @@ fq.q
-      ORDER BY fts_score DESC
+        ${sourceFilterClause}
+      ORDER BY fts_score DESC, c.id ASC
       LIMIT $4
     )
     SELECT
-      id,
-      source_id,
-      workspace_id,
-      access_level,
-      chunk_index,
-      locator,
-      content,
-      metadata,
+      r.id,
+      r.source_id,
+      s.title AS source_title,
+      s.source_type,
+      s.source_url,
+      r.workspace_id,
+      r.access_level,
+      r.chunk_index,
+      r.locator,
+      r.content,
+      r.metadata,
+      r.cosine_similarity,
+      r.fts_score,
+      (1.0 / (60.0 + r.f_rank)) AS rrf_score
+    FROM ranked r
+    INNER JOIN sources s ON s.id = r.source_id
+    WHERE s.workspace_id = $2
+      AND s.access_level = ANY($3::text[])
+    ORDER BY r.fts_score DESC, r.cosine_similarity DESC, r.id ASC
+  `;
+
+  const result = await query<RawChunkRow>(sql, queryParams);
+  return result.rows.map(mapRow);
+}
+
+/**
+ * Fetches neighboring chunks (e.g., chunkIndex - 1, chunkIndex + 1) from the same source,
+ * strictly scoped to the caller's `(workspace_id, allowedAccessLevels)` in SQL.
+ */
+export async function getAdjacentChunks(params: AdjacentChunksParams): Promise<RetrievedChunk[]> {
+  const { workspaceId, allowedAccessLevels } = assertValidAuthContext(params);
+  const sourceId = params.sourceId.trim();
+  if (!sourceId) {
+    throw new Error("sourceId must be non-empty.");
+  }
+
+  const chunkIndex = Math.floor(params.chunkIndex);
+  if (!Number.isFinite(chunkIndex) || chunkIndex < 0) {
+    throw new Error("chunkIndex must be a non-negative integer.");
+  }
+
+  const windowSize = Math.max(1, Math.min(3, Math.floor(params.window ?? 1)));
+  const minIndex = Math.max(0, chunkIndex - windowSize);
+  const maxIndex = chunkIndex + windowSize;
+
+  const sql = `
+    SELECT
+      c.id,
+      c.source_id,
+      s.title AS source_title,
+      s.source_type,
+      s.source_url,
+      c.workspace_id,
+      c.access_level,
+      c.chunk_index,
+      c.locator,
+      c.content,
+      c.metadata,
       0.0 AS cosine_similarity,
-      fts_score,
-      (1.0 / (60.0 + f_rank)) AS rrf_score
-    FROM ranked
-    ORDER BY fts_score DESC
+      0.0 AS fts_score,
+      0.0 AS rrf_score
+    FROM chunks c
+    INNER JOIN sources s ON s.id = c.source_id
+    WHERE c.source_id = $1
+      AND c.workspace_id = $2
+      AND c.access_level = ANY($3::text[])
+      AND s.workspace_id = $2
+      AND s.access_level = ANY($3::text[])
+      AND c.chunk_index BETWEEN $4 AND $5
+      AND c.chunk_index <> $6
+    ORDER BY c.chunk_index ASC, c.id ASC
   `;
 
   const result = await query<RawChunkRow>(sql, [
-    params.queryText,
+    sourceId,
     workspaceId,
     allowedAccessLevels,
-    limit,
+    minIndex,
+    maxIndex,
+    chunkIndex,
   ]);
 
   return result.rows.map(mapRow);

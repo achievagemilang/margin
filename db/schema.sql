@@ -118,6 +118,7 @@ CREATE INDEX IF NOT EXISTS idx_agent_steps_trace_step
 CREATE TABLE IF NOT EXISTS decision_memos (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id TEXT NOT NULL,
+  access_level TEXT NOT NULL DEFAULT 'public' CHECK (access_level IN ('public', 'private')),
   trace_id UUID REFERENCES query_traces(id) ON DELETE SET NULL,
   title TEXT NOT NULL,
   summary TEXT NOT NULL,
@@ -131,6 +132,9 @@ CREATE TABLE IF NOT EXISTS decision_memos (
 
 CREATE INDEX IF NOT EXISTS idx_decision_memos_workspace_status
   ON decision_memos (workspace_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_decision_memos_workspace_access
+  ON decision_memos (workspace_id, access_level, created_at DESC);
 
 -- 6. audit_logs (append-only)
 CREATE TABLE IF NOT EXISTS audit_logs (

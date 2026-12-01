@@ -26,6 +26,16 @@ export function jsonError(status: number, code: string, message: string): NextRe
 }
 
 export function handleRouteError(error: unknown, contextLabel?: string): NextResponse {
+  if (
+    error &&
+    typeof error === "object" &&
+    "digest" in error &&
+    typeof (error as { digest?: unknown }).digest === "string" &&
+    (error as { digest: string }).digest.startsWith("NEXT_")
+  ) {
+    throw error;
+  }
+
   if (error instanceof ApiError) {
     return jsonError(error.status, error.code, error.message);
   }

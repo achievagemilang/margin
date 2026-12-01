@@ -1,12 +1,96 @@
-import { GoogleGenAI, ThinkingLevel, type GenerateContentConfig } from "@google/genai";
+import { createHash } from "node:crypto";
+
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  type Content,
+  type GenerateContentConfig,
+  type Part,
+} from "@google/genai";
+
+import { getRedisClient } from "./redis";
 
 export const EMBEDDING_DIMENSIONS = 768 as const;
+export const DEFAULT_EMBEDDING_CACHE_TTL_SECONDS = 86_400; // 24 hours
 
 export const DEFAULT_EMBEDDING_MODEL = "gemini-embedding-2";
 export const DEFAULT_AGENT_MODEL = "gemini-3.8-flash";
 export const DEFAULT_WORKFLOW_MODEL = "gemini-3.5-flash-lite";
 
 export type AgentThinkingLevel = "LOW" | "MEDIUM" | "HIGH";
+
+export interface EmbedQueryResult {
+  vector: number[];
+  cacheHit: boolean;
+  embeddingMs: number;
+}
+
+export function isRetryableGeminiError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError" || name === "TimeoutError") {
+    return true;
+  }
+  const status = (error as { status?: unknown }).status;
+  if (status === 429 || status === 500 || status === 503 || status === 504) {
+    return true;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : "";
+  return (
+    message.includes("UNAVAILABLE") ||
+    message.includes("RESOURCE_EXHAUSTED") ||
+    message.includes("This operation was aborted") ||
+    message.includes('"code":503') ||
+    message.includes('"code":429')
+  );
+}
+
+export interface GeminiRetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+}
+
+/**
+ * Bounded exponential-backoff retry helper for transient Gemini 429/503 demand spikes
+ * and per-turn request timeouts.
+ */
+export async function withGeminiRetry<T>(
+  operation: () => Promise<T>,
+  optionsOrMaxAttempts: number | GeminiRetryOptions = 3,
+): Promise<T> {
+  const opts: GeminiRetryOptions =
+    typeof optionsOrMaxAttempts === "number"
+      ? { maxAttempts: optionsOrMaxAttempts }
+      : optionsOrMaxAttempts;
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? 3);
+  const baseDelayMs = Math.max(100, opts.baseDelayMs ?? 1_200);
+  const maxDelayMs = Math.max(baseDelayMs, opts.maxDelayMs ?? 6_000);
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= maxAttempts || !isRetryableGeminiError(error)) {
+        throw error;
+      }
+      const backoffMs =
+        Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1)) +
+        Math.floor(Math.random() * 350);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+  throw lastError;
+}
 
 export function getEmbeddingModel(): string {
   return process.env.GEMINI_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL;
@@ -18,6 +102,46 @@ export function getAgentModel(): string {
 
 export function getWorkflowModel(): string {
   return process.env.GEMINI_WORKFLOW_MODEL?.trim() || DEFAULT_WORKFLOW_MODEL;
+}
+
+export function getAgentFallbackModel(): string {
+  return process.env.GEMINI_AGENT_FALLBACK_MODEL?.trim() || getWorkflowModel();
+}
+
+export function isAgentFallbackEnabled(): boolean {
+  return (process.env.GEMINI_AGENT_FALLBACK_ENABLED ?? "true").trim().toLowerCase() !== "false";
+}
+
+/**
+ * Strips model-specific `thought` parts and opaque `thoughtSignature` tokens when
+ * handing an in-flight multi-turn conversation from one Gemini model to a fallback model,
+ * while preserving all user text, model text, functionCall, and functionResponse parts.
+ */
+export function sanitizeContentsForModelSwitch(contents: readonly Content[]): Content[] {
+  const sanitized: Content[] = [];
+  for (const turn of contents) {
+    const rawParts = turn.parts ?? [];
+    const keptParts: Part[] = [];
+    for (const part of rawParts) {
+      if (part.thought) {
+        continue;
+      }
+      if ("thoughtSignature" in part && part.thoughtSignature !== undefined) {
+        const clone: Part = { ...part };
+        delete clone.thoughtSignature;
+        keptParts.push(clone);
+      } else {
+        keptParts.push(part);
+      }
+    }
+    if (keptParts.length > 0) {
+      sanitized.push({
+        ...(turn.role ? { role: turn.role } : {}),
+        parts: keptParts,
+      });
+    }
+  }
+  return sanitized;
 }
 
 let cachedClient: GoogleGenAI | undefined;
@@ -139,4 +263,69 @@ export async function embedDocument(text: string): Promise<number[]> {
  */
 export async function embedQuery(text: string): Promise<number[]> {
   return embedSingleText(text, "RETRIEVAL_QUERY");
+}
+
+export function normalizeQueryForCache(text: string): string {
+  return text.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function buildQueryEmbeddingCacheKey(model: string, normalizedQuery: string): string {
+  const hash = createHash("sha256").update(normalizedQuery, "utf8").digest("hex");
+  return `embed:v1:${model}:${hash}`;
+}
+
+/**
+ * Cache-aware query embedding using Upstash Redis keyed by
+ * `embed:v1:<model>:<sha256(normalizedQuery)>`.
+ * Safely falls through when Redis is unconfigured locally or transiently unavailable.
+ */
+export async function embedQueryWithCache(
+  text: string,
+  ttlSeconds: number = DEFAULT_EMBEDDING_CACHE_TTL_SECONDS,
+): Promise<EmbedQueryResult> {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error("Cannot embed empty text for taskType=RETRIEVAL_QUERY.");
+  }
+
+  const startedAt = performance.now();
+  const model = getEmbeddingModel();
+  const normalizedQuery = normalizeQueryForCache(trimmed);
+  const cacheKey = buildQueryEmbeddingCacheKey(model, normalizedQuery);
+  const redis = getRedisClient();
+
+  if (redis.isEnabled) {
+    try {
+      const cached = await redis.get<unknown>(cacheKey);
+      if (
+        Array.isArray(cached) &&
+        cached.length === EMBEDDING_DIMENSIONS &&
+        cached.every((v): v is number => typeof v === "number" && Number.isFinite(v))
+      ) {
+        return {
+          vector: l2Normalize(cached),
+          cacheHit: true,
+          embeddingMs: Math.max(0, Math.round(performance.now() - startedAt)),
+        };
+      }
+    } catch (error) {
+      console.warn("[embedQueryWithCache] Redis GET failed, falling through to Gemini:", error);
+    }
+  }
+
+  const vector = await embedSingleText(trimmed, "RETRIEVAL_QUERY");
+
+  if (redis.isEnabled) {
+    try {
+      await redis.set(cacheKey, vector, ttlSeconds);
+    } catch (error) {
+      console.warn("[embedQueryWithCache] Redis SET failed, continuing uncached:", error);
+    }
+  }
+
+  return {
+    vector,
+    cacheHit: false,
+    embeddingMs: Math.max(0, Math.round(performance.now() - startedAt)),
+  };
 }
