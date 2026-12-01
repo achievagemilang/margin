@@ -1,0 +1,11 @@
+{
+  "typecheck-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/typecheck-stop.mjs",
+        "timeout": 30
+      }
+    ]
+  }
+}
