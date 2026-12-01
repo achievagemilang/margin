@@ -43,10 +43,29 @@ export function isRetryableGeminiError(error: unknown): boolean {
       : typeof (error as { message?: unknown }).message === "string"
         ? (error as { message: string }).message
         : "";
+  const causeCode =
+    error instanceof Error &&
+    error.cause &&
+    typeof error.cause === "object" &&
+    "code" in error.cause &&
+    typeof (error.cause as { code?: unknown }).code === "string"
+      ? (error.cause as { code: string }).code
+      : "";
+  if (
+    causeCode === "UND_ERR_CONNECT_TIMEOUT" ||
+    causeCode === "UND_ERR_HEADERS_TIMEOUT" ||
+    causeCode === "UND_ERR_SOCKET" ||
+    causeCode === "ECONNRESET" ||
+    causeCode === "ETIMEDOUT"
+  ) {
+    return true;
+  }
+
   return (
     message.includes("UNAVAILABLE") ||
     message.includes("RESOURCE_EXHAUSTED") ||
     message.includes("This operation was aborted") ||
+    message.includes("fetch failed") ||
     message.includes('"code":503') ||
     message.includes('"code":429')
   );
@@ -234,14 +253,18 @@ async function embedSingleText(
 
   // CRITICAL: gemini-embedding-2 aggregates arrays passed in `contents` into a single vector.
   // Always embed exactly one string per embedContent call.
-  const response = await ai.models.embedContent({
-    model,
-    contents: trimmed,
-    config: {
-      taskType,
-      outputDimensionality: EMBEDDING_DIMENSIONS,
-    },
-  });
+  const response = await withGeminiRetry(
+    () =>
+      ai.models.embedContent({
+        model,
+        contents: trimmed,
+        config: {
+          taskType,
+          outputDimensionality: EMBEDDING_DIMENSIONS,
+        },
+      }),
+    { maxAttempts: 3, baseDelayMs: 800, maxDelayMs: 3_000 },
+  );
 
   const values = response.embeddings?.[0]?.values;
   if (!values) {

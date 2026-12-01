@@ -1,4 +1,4 @@
-import type { RetrievedChunk, SourceType } from "./retrieval";
+import type { AccessLevel, RetrievedChunk, SourceType } from "./retrieval";
 
 const MAX_BRACKET_BUFFER_CHARS = 100;
 const MAX_UUID_LIST_BUFFER_CHARS = 260;
@@ -13,6 +13,7 @@ export interface RenderedCitation {
   sourceTitle: string;
   sourceType: SourceType;
   sourceUrl: string | null;
+  accessLevel: AccessLevel;
   chunkIndex: number;
   locator: string;
   snippet: string;
@@ -209,6 +210,7 @@ export function createCitationStreamParser(
         sourceTitle: chunk.sourceTitle,
         sourceType: chunk.sourceType,
         sourceUrl: chunk.sourceUrl,
+        accessLevel: chunk.accessLevel,
         chunkIndex: chunk.chunkIndex,
         locator: chunk.locator,
         snippet: buildSnippet(chunk.content),

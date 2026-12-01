@@ -77,9 +77,12 @@ CREATE INDEX IF NOT EXISTS idx_chunks_workspace_access
 CREATE TABLE IF NOT EXISTS query_traces (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   workspace_id TEXT NOT NULL,
+  access_level TEXT NOT NULL DEFAULT 'public' CHECK (access_level IN ('public', 'private')),
   query_text TEXT NOT NULL,
   execution_mode TEXT NOT NULL CHECK (execution_mode IN ('workflow', 'agent')),
   retrieval_mode TEXT NOT NULL CHECK (retrieval_mode IN ('hybrid', 'vector', 'fts')),
+  model TEXT,
+  fallback_used BOOLEAN NOT NULL DEFAULT false,
   step_count INTEGER NOT NULL DEFAULT 0,
   tool_calls_count INTEGER NOT NULL DEFAULT 0,
   top_similarity DOUBLE PRECISION,
@@ -97,6 +100,9 @@ CREATE TABLE IF NOT EXISTS query_traces (
 
 CREATE INDEX IF NOT EXISTS idx_query_traces_workspace_created
   ON query_traces (workspace_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_query_traces_workspace_access_created
+  ON query_traces (workspace_id, access_level, created_at DESC);
 
 -- 4. agent_steps
 CREATE TABLE IF NOT EXISTS agent_steps (
@@ -186,3 +192,22 @@ CREATE TABLE IF NOT EXISTS eval_cases (
 
 CREATE INDEX IF NOT EXISTS idx_eval_cases_workspace_type
   ON eval_cases (workspace_id, case_type);
+
+-- 9. eval_runs
+CREATE TABLE IF NOT EXISTS eval_runs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  workspace_id TEXT NOT NULL DEFAULT 'eval',
+  label TEXT NOT NULL DEFAULT 'manual',
+  execution_mode TEXT NOT NULL CHECK (execution_mode IN ('workflow', 'agent')),
+  retrieval_mode TEXT NOT NULL CHECK (retrieval_mode IN ('hybrid', 'vector', 'fts')),
+  refusal_threshold DOUBLE PRECISION NOT NULL,
+  total_cases INTEGER NOT NULL DEFAULT 0,
+  fallback_count INTEGER NOT NULL DEFAULT 0,
+  summary_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+  slice_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
+  case_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_workspace_created
+  ON eval_runs (workspace_id, created_at DESC);

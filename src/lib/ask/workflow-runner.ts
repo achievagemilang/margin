@@ -10,6 +10,7 @@ import {
   ftsSearch,
   hybridSearch,
   vectorSearch,
+  type AccessLevel,
   type RetrievalMode,
   type RetrievedChunk,
   type SourceType,
@@ -19,7 +20,7 @@ import {
   formatUntrustedEvidenceBlock,
   WORKFLOW_SYSTEM_PROMPT,
 } from "./prompts";
-import type { SseEmitter } from "./sse";
+import type { AskRunSummary, SseEmitter } from "./sse";
 
 export interface WorkflowRunParams {
   auth: AuthContext;
@@ -84,8 +85,11 @@ async function runRetrieval(params: {
 
 async function insertWorkflowTrace(params: {
   workspaceId: string;
+  accessLevel: AccessLevel;
   queryText: string;
   retrievalMode: RetrievalMode;
+  model: string | null;
+  fallbackUsed: boolean;
   topSimilarity: number | null;
   refused: boolean;
   cacheHit: boolean;
@@ -101,9 +105,12 @@ async function insertWorkflowTrace(params: {
     `
       INSERT INTO query_traces (
         workspace_id,
+        access_level,
         query_text,
         execution_mode,
         retrieval_mode,
+        model,
+        fallback_used,
         step_count,
         tool_calls_count,
         top_similarity,
@@ -117,13 +124,16 @@ async function insertWorkflowTrace(params: {
         output_tokens,
         cost_usd
       )
-      VALUES ($1, $2, 'workflow', $3, 0, 0, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      VALUES ($1, $2, $3, 'workflow', $4, $5, $6, 0, 0, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       RETURNING id
     `,
     [
       params.workspaceId,
+      params.accessLevel,
       params.queryText,
       params.retrievalMode,
+      params.model,
+      params.fallbackUsed,
       params.topSimilarity,
       params.refused,
       params.cacheHit,
@@ -139,9 +149,10 @@ async function insertWorkflowTrace(params: {
   return result.rows[0].id;
 }
 
-export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
+export async function runWorkflowAsk(params: WorkflowRunParams): Promise<AskRunSummary> {
   const { auth, queryText, retrievalMode, sourceType, emit } = params;
   const startedAt = performance.now();
+  const traceAccessLevel: AccessLevel = auth.isAdmin ? "private" : "public";
 
   // 1. Cache-aware query embedding
   const embedResult = await embedQueryWithCache(queryText);
@@ -163,8 +174,11 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
     const totalMs = Math.max(0, Math.round(performance.now() - startedAt));
     const traceId = await insertWorkflowTrace({
       workspaceId: auth.workspaceId,
+      accessLevel: traceAccessLevel,
       queryText,
       retrievalMode,
+      model: null,
+      fallbackUsed: false,
       topSimilarity: refusalDecision.topSimilarity,
       refused: true,
       cacheHit: embedResult.cacheHit,
@@ -185,6 +199,16 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
       ftsOverrideUsed: refusalDecision.ftsOverrideUsed,
     });
 
+    const metrics = {
+      embeddingMs: embedResult.embeddingMs,
+      retrievalMs,
+      ttftMs: null,
+      totalMs,
+      inputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+    };
+
     emit("done", {
       traceId,
       executionMode: "workflow",
@@ -195,17 +219,28 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
       cacheHit: embedResult.cacheHit,
       stepCount: 0,
       toolCallsCount: 0,
-      metrics: {
-        embeddingMs: embedResult.embeddingMs,
-        retrievalMs,
-        ttftMs: null,
-        totalMs,
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-      },
+      metrics,
     });
-    return;
+
+    return {
+      traceId,
+      executionMode: "workflow",
+      retrievalMode,
+      modelUsed: null,
+      fallbackUsed: false,
+      refused: true,
+      cacheHit: embedResult.cacheHit,
+      stepCount: 0,
+      toolCallsCount: 0,
+      topSimilarity: refusalDecision.topSimilarity,
+      renderedText: DETERMINISTIC_REFUSAL_MESSAGE,
+      citations: [],
+      strippedCount: 0,
+      retrievedChunks: chunks,
+      toolNamesUsed: [],
+      proposedMemoCount: 0,
+      metrics,
+    };
   }
 
   // 4. Stream grounded generation via gemini-3.5-flash-lite with real-time citation remapping
@@ -219,43 +254,56 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
     `User question: ${queryText}`,
   ].join("\n");
 
-  const stream = await withGeminiRetry(() =>
-    ai.models.generateContentStream({
-      model,
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-      config: {
-        systemInstruction: WORKFLOW_SYSTEM_PROMPT,
-        abortSignal: AbortSignal.timeout(30_000),
-      },
-    }),
-  );
-
-  const parser = createCitationStreamParser(chunks);
+  let parser = createCitationStreamParser(chunks);
   let ttftMs: number | null = null;
   let finalInputTokens = 0;
   let finalOutputTokens = 0;
+  let emittedAnyToken = false;
 
-  for await (const chunk of stream) {
-    if (chunk.usageMetadata) {
-      const usage = extractUsageTokens(chunk.usageMetadata);
-      finalInputTokens = usage.inputTokens;
-      finalOutputTokens = usage.outputTokens;
-    }
-
-    const parts = chunk.candidates?.[0]?.content?.parts;
-    const rawDelta = extractNonThoughtText(parts, chunk.text);
-    if (!rawDelta) {
-      continue;
-    }
-
-    const mappedDelta = parser.push(rawDelta);
-    if (mappedDelta) {
-      if (ttftMs === null) {
-        ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+  await withGeminiRetry(
+    async () => {
+      if (emittedAnyToken) {
+        throw new Error("Stream interrupted after emitting partial tokens.");
       }
-      emit("token", { text: mappedDelta });
-    }
-  }
+
+      parser = createCitationStreamParser(chunks);
+      finalInputTokens = 0;
+      finalOutputTokens = 0;
+
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        config: {
+          systemInstruction: WORKFLOW_SYSTEM_PROMPT,
+          abortSignal: AbortSignal.timeout(30_000),
+        },
+      });
+
+      for await (const chunk of stream) {
+        if (chunk.usageMetadata) {
+          const usage = extractUsageTokens(chunk.usageMetadata);
+          finalInputTokens = usage.inputTokens;
+          finalOutputTokens = usage.outputTokens;
+        }
+
+        const parts = chunk.candidates?.[0]?.content?.parts;
+        const rawDelta = extractNonThoughtText(parts, chunk.text);
+        if (!rawDelta) {
+          continue;
+        }
+
+        const mappedDelta = parser.push(rawDelta);
+        if (mappedDelta) {
+          if (ttftMs === null) {
+            ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+          }
+          emittedAnyToken = true;
+          emit("token", { text: mappedDelta });
+        }
+      }
+    },
+    { maxAttempts: 3, baseDelayMs: 1_200, maxDelayMs: 6_000 },
+  );
 
   const trailing = parser.flush();
   if (trailing) {
@@ -275,8 +323,11 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
 
   const traceId = await insertWorkflowTrace({
     workspaceId: auth.workspaceId,
+    accessLevel: traceAccessLevel,
     queryText,
     retrievalMode,
+    model,
+    fallbackUsed: false,
     topSimilarity: refusalDecision.topSimilarity,
     refused: false,
     cacheHit: embedResult.cacheHit,
@@ -295,6 +346,16 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
     strippedCount: citationResult.strippedCount,
   });
 
+  const metrics = {
+    embeddingMs: embedResult.embeddingMs,
+    retrievalMs,
+    ttftMs,
+    totalMs,
+    inputTokens: finalInputTokens,
+    outputTokens: finalOutputTokens,
+    costUsd,
+  };
+
   emit("done", {
     traceId,
     executionMode: "workflow",
@@ -305,14 +366,26 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<void> {
     cacheHit: embedResult.cacheHit,
     stepCount: 0,
     toolCallsCount: 0,
-    metrics: {
-      embeddingMs: embedResult.embeddingMs,
-      retrievalMs,
-      ttftMs,
-      totalMs,
-      inputTokens: finalInputTokens,
-      outputTokens: finalOutputTokens,
-      costUsd,
-    },
+    metrics,
   });
+
+  return {
+    traceId,
+    executionMode: "workflow",
+    retrievalMode,
+    modelUsed: model,
+    fallbackUsed: false,
+    refused: false,
+    cacheHit: embedResult.cacheHit,
+    stepCount: 0,
+    toolCallsCount: 0,
+    topSimilarity: refusalDecision.topSimilarity,
+    renderedText: citationResult.renderedText,
+    citations: citationResult.citations,
+    strippedCount: citationResult.strippedCount,
+    retrievedChunks: chunks,
+    toolNamesUsed: [],
+    proposedMemoCount: 0,
+    metrics,
+  };
 }

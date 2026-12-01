@@ -15,15 +15,15 @@ Margin is a cited, permission-isolated knowledge workspace built for Forward Dep
   - **Agent Trace Tab:** Displays `query_traces` latency breakdown (`embedding_ms`, `retrieval_ms`, `ttft_ms`, `total_ms`), token usage, `cost_usd`, and ordered `agent_steps` (`OK` | `ERROR` | `TIMEOUT` | `BLOCKED`).
   - **Pending Decision Memo Banner:** When the agent proposes a write (`create_decision_memo`), renders a `PENDING_APPROVAL` review card with inline `Approve` / `Reject` actions.
 
-### Screen 2: Knowledge Library & Ingestion (`/sources`)
-- **Source Upload & Connectors:** Supports Markdown uploads, PDF uploads (`unpdf`), YouTube transcript ingestion, and GitHub webhook sync.
+### Screen 2: Knowledge Library & Ingestion (`/library`)
+- **Source Upload & Connectors:** Supports Markdown uploads (paste or `.md` drop), PDF uploads (`unpdf`, 4 MB cap), YouTube transcript ingestion (URL + first-class transcript paste), and GitHub webhook sync.
 - **Access Tagging:** Explicit `public` or `private` classification per source within the active `workspace_id`.
-- **Idempotent Re-Ingestion Status:** Displays `status` (`PENDING` | `FETCHING` | `CHUNKING` | `EMBEDDING` | `INDEXED` | `FAILED`), `chunks_total`, `chunks_embedded`, `chunks_skipped` (SHA-256 diff savings), and `error_message` for Upstash Workflow checkpointed jobs. Structured citation metadata (`{ page }` for PDFs, `{ startSeconds, endSeconds, timestampParam }` for YouTube) is stored in `chunks.metadata`.
+- **Idempotent Re-Ingestion Status:** Displays `status` (`PENDING` | `FETCHING` | `CHUNKING` | `EMBEDDING` | `INDEXED` | `FAILED`), `chunks_total`, `chunks_embedded`, `chunks_skipped` (SHA-256 diff savings), and `error_message` for Upstash Workflow checkpointed jobs, with live polling, Re-upload/Update, and admin-only Delete. Structured citation metadata (`{ page }` for PDFs, `{ startSeconds, endSeconds, timestampParam }` for YouTube) is stored in `chunks.metadata`.
 
-### Screen 3: Governance, Approvals & Observability (`/ops`)
-- **HITL Approval Queue:** Lists `decision_memos` in `PENDING_APPROVAL`, `APPROVED`, and `REJECTED` states with cited chunks and reviewer metadata. Approving/rejecting appends an immutable event to `audit_logs`.
-- **Audit Log Viewer:** Read-only timeline of append-only `audit_logs` (`actor`, `action`, `resource_type`, `resource_id`, `metadata`, `created_at`).
-- **Telemetry & Eval Scorecard:** Aggregate metrics from `query_traces` (cache hit rate, refusal rate, P95 latency, cost/1K queries) and latest `eval_cases` matrix results.
+### Screen 3: Observability, Eval Lab & Audit Log (`/eval`)
+- **Telemetry KPIs & Trace Explorer:** Aggregate metrics from ACL-isolated `query_traces` (`P50 / P95` latency, refusal rate, cache hit rate, cost/1K queries) plus an interactive trace table expanding ordered `agent_steps` (`GET /api/traces` and `GET /api/traces/[id]`).
+- **Golden Eval Lab:** Displays persisted `eval_runs` scorecards across slices (`lookup`, `multi_hop`, `refusal`, `security_isolation`, `prompt_injection`) and `workflow` vs `agent` / `vector` vs `hybrid` comparisons (`GET /api/eval/runs` sanitized for public callers; admin-only `POST /api/eval/run`).
+- **Audit Log Tab (Admin-Only):** Read-only timeline of append-only `audit_logs` (`actor`, `action`, `resource_type`, `resource_id`, `metadata`, `created_at`) backed by strictly admin-gated `GET /api/audit-logs` (`403` for unauthenticated callers). HITL `decision_memos` review (`Approve` / `Reject`) is also surfaced directly on `/` alongside live `memo_proposal` events.
 
 ---
 

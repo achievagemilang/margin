@@ -1,5 +1,5 @@
 import type { RenderedCitation } from "../citations";
-import type { AccessLevel, RetrievalMode } from "../retrieval";
+import type { AccessLevel, RetrievalMode, RetrievedChunk } from "../retrieval";
 
 export type ExecutionMode = "workflow" | "agent";
 export type AgentStepStatus = "OK" | "ERROR" | "TIMEOUT" | "BLOCKED";
@@ -86,6 +86,27 @@ export interface AskSseEventMap {
   refusal: AskRefusalEvent;
   done: AskDoneEvent;
   error: AskErrorEvent;
+}
+
+export interface AskRunSummary {
+  traceId: string;
+  executionMode: ExecutionMode;
+  retrievalMode: RetrievalMode;
+  modelUsed: string | null;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  refused: boolean;
+  cacheHit: boolean;
+  stepCount: number;
+  toolCallsCount: number;
+  topSimilarity: number | null;
+  renderedText: string;
+  citations: RenderedCitation[];
+  strippedCount: number;
+  retrievedChunks: RetrievedChunk[];
+  toolNamesUsed: string[];
+  proposedMemoCount: number;
+  metrics: AskDoneEvent["metrics"];
 }
 
 export type SseEmitter = <K extends keyof AskSseEventMap>(

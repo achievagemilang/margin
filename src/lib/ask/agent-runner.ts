@@ -41,7 +41,7 @@ import {
   DETERMINISTIC_REFUSAL_MESSAGE,
   formatUntrustedEvidenceBlock,
 } from "./prompts";
-import type { AgentStepStatus, DecisionMemoRow, SseEmitter } from "./sse";
+import type { AgentStepStatus, AskRunSummary, DecisionMemoRow, SseEmitter } from "./sse";
 
 export const MAX_STEPS = 4;
 const TOOL_TIMEOUT_MS = 8_000;
@@ -231,16 +231,21 @@ function extractFunctionCalls(parts?: Part[]): FunctionCall[] {
 
 async function createInitialAgentTrace(params: {
   workspaceId: string;
+  accessLevel: AccessLevel;
   queryText: string;
   retrievalMode: RetrievalMode;
+  model: string;
 }): Promise<string> {
   const result = await query<{ id: string }>(
     `
       INSERT INTO query_traces (
         workspace_id,
+        access_level,
         query_text,
         execution_mode,
         retrieval_mode,
+        model,
+        fallback_used,
         step_count,
         tool_calls_count,
         refused,
@@ -253,16 +258,18 @@ async function createInitialAgentTrace(params: {
         output_tokens,
         cost_usd
       )
-      VALUES ($1, $2, 'agent', $3, 0, 0, false, false, 0, 0, NULL, 0, 0, 0, 0)
+      VALUES ($1, $2, $3, 'agent', $4, $5, false, 0, 0, false, false, 0, 0, NULL, 0, 0, 0, 0)
       RETURNING id
     `,
-    [params.workspaceId, params.queryText, params.retrievalMode],
+    [params.workspaceId, params.accessLevel, params.queryText, params.retrievalMode, params.model],
   );
   return result.rows[0].id;
 }
 
 async function updateAgentTrace(params: {
   traceId: string;
+  model: string;
+  fallbackUsed: boolean;
   stepCount: number;
   toolCallsCount: number;
   topSimilarity: number | null;
@@ -279,22 +286,26 @@ async function updateAgentTrace(params: {
   await query(
     `
       UPDATE query_traces
-      SET step_count = $2,
-          tool_calls_count = $3,
-          top_similarity = $4,
-          refused = $5,
-          cache_hit = $6,
-          embedding_ms = $7,
-          retrieval_ms = $8,
-          ttft_ms = $9,
-          total_ms = $10,
-          input_tokens = $11,
-          output_tokens = $12,
-          cost_usd = $13
+      SET model = $2,
+          fallback_used = $3,
+          step_count = $4,
+          tool_calls_count = $5,
+          top_similarity = $6,
+          refused = $7,
+          cache_hit = $8,
+          embedding_ms = $9,
+          retrieval_ms = $10,
+          ttft_ms = $11,
+          total_ms = $12,
+          input_tokens = $13,
+          output_tokens = $14,
+          cost_usd = $15
       WHERE id = $1
     `,
     [
       params.traceId,
+      params.model,
+      params.fallbackUsed,
       params.stepCount,
       params.toolCallsCount,
       params.topSimilarity,
@@ -345,7 +356,7 @@ interface ToolExecutionResult {
   responsePayload: Record<string, unknown>;
 }
 
-export async function runAgentAsk(params: AgentRunParams): Promise<void> {
+export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary> {
   const { auth, queryText, retrievalMode, sourceType, emit } = params;
   const startedAt = performance.now();
   const primaryAgentModel = getAgentModel();
@@ -353,16 +364,20 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
   const fallbackEnabled = isAgentFallbackEnabled();
   const thinkingLevel = resolveAgentThinkingLevel();
   const ai = getGenAIClient();
+  const traceAccessLevel: AccessLevel = auth.isAdmin ? "private" : "public";
 
   const traceId = await createInitialAgentTrace({
     workspaceId: auth.workspaceId,
+    accessLevel: traceAccessLevel,
     queryText,
     retrievalMode,
+    model: primaryAgentModel,
   });
 
   const allRetrievedChunks = new Map<string, RetrievedChunk>();
   const searchScoredChunks: RetrievedChunk[] = [];
   const seenToolCalls = new Set<string>();
+  const toolNamesUsed: string[] = [];
   const usageByModel = new Map<string, { inputTokens: number; outputTokens: number }>();
 
   let activeModel = primaryAgentModel;
@@ -454,6 +469,15 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
       );
       activeModel = fallbackAgentModel;
       contents = sanitizeContentsForModelSwitch(contents);
+
+      emit("step", {
+        stepNumber: Math.max(1, stepCount),
+        toolName: "model_fallback",
+        status: "OK",
+        args: { from: primaryAgentModel, to: fallbackAgentModel },
+        summary: `${fallbackReason}; switched cleanly to ${fallbackAgentModel}.`,
+        durationMs: 0,
+      });
 
       const result = await withGeminiRetry(
         () => invoke(activeModel, contents, 25_000),
@@ -822,6 +846,9 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
         }
 
         const durationMs = Math.max(0, Math.round(performance.now() - toolStartedAt));
+        if (outcome.status === "OK") {
+          toolNamesUsed.push(toolName);
+        }
 
         await insertAgentStep({
           traceId,
@@ -865,6 +892,8 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
 
       await updateAgentTrace({
         traceId,
+        model: activeModel,
+        fallbackUsed,
         stepCount,
         toolCallsCount,
         topSimilarity: searchScoredChunks.length > 0 ? refusalDecision.topSimilarity : 0,
@@ -890,6 +919,16 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
         ftsOverrideUsed: refusalDecision.ftsOverrideUsed,
       });
 
+      const refusalMetrics = {
+        embeddingMs: totalEmbeddingMs,
+        retrievalMs: totalRetrievalMs,
+        ttftMs: null,
+        totalMs,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        costUsd,
+      };
+
       emit("done", {
         traceId,
         executionMode: "agent",
@@ -901,17 +940,29 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
         cacheHit: anyCacheHit,
         stepCount,
         toolCallsCount,
-        metrics: {
-          embeddingMs: totalEmbeddingMs,
-          retrievalMs: totalRetrievalMs,
-          ttftMs: null,
-          totalMs,
-          inputTokens: totalInputTokens,
-          outputTokens: totalOutputTokens,
-          costUsd,
-        },
+        metrics: refusalMetrics,
       });
-      return;
+
+      return {
+        traceId,
+        executionMode: "agent",
+        retrievalMode,
+        modelUsed: activeModel,
+        fallbackUsed,
+        ...(fallbackReason ? { fallbackReason } : {}),
+        refused: true,
+        cacheHit: anyCacheHit,
+        stepCount,
+        toolCallsCount,
+        topSimilarity: searchScoredChunks.length > 0 ? refusalDecision.topSimilarity : 0,
+        renderedText: DETERMINISTIC_REFUSAL_MESSAGE,
+        citations: [],
+        strippedCount: 0,
+        retrievedChunks: Array.from(allRetrievedChunks.values()),
+        toolNamesUsed,
+        proposedMemoCount: memoCreatedCount,
+        metrics: refusalMetrics,
+      };
     }
 
     // 3. Emit grounded final answer through the real-time citation stream parser
@@ -932,45 +983,57 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
       }
     } else {
       // Loop ended on a tool call (e.g., MAX_STEPS = 4): run 1 final streaming synthesis turn with tools omitted.
-      const { result: synthesisStream, modelUsed: synthesisModel } =
-        await callAgentModelWithFallback((model, turnContents, timeoutMs) =>
-          ai.models.generateContentStream({
+      let synthesisInputTokens = 0;
+      let synthesisOutputTokens = 0;
+      let synthesisEmitted = false;
+
+      const { modelUsed: synthesisModel } = await callAgentModelWithFallback(
+        async (model, turnContents, timeoutMs) => {
+          if (synthesisEmitted) {
+            throw new Error("Synthesis stream interrupted after emitting partial tokens.");
+          }
+
+          synthesisInputTokens = 0;
+          synthesisOutputTokens = 0;
+
+          const synthesisStream = await ai.models.generateContentStream({
             model,
             contents: turnContents,
             config: buildAgentGenerationConfig(thinkingLevel, {
               systemInstruction: AGENT_SYSTEM_PROMPT,
               abortSignal: AbortSignal.timeout(timeoutMs),
             }),
-          }),
-        );
+          });
 
-      let synthesisInputTokens = 0;
-      let synthesisOutputTokens = 0;
+          for await (const chunk of synthesisStream) {
+            if (chunk.usageMetadata) {
+              const usage = extractUsageTokens(chunk.usageMetadata);
+              synthesisInputTokens = usage.inputTokens;
+              synthesisOutputTokens = usage.outputTokens;
+            }
 
-      for await (const chunk of synthesisStream) {
-        if (chunk.usageMetadata) {
-          const usage = extractUsageTokens(chunk.usageMetadata);
-          synthesisInputTokens = usage.inputTokens;
-          synthesisOutputTokens = usage.outputTokens;
-        }
+            const chunkParts = chunk.candidates?.[0]?.content?.parts;
+            const delta =
+              chunkParts && chunkParts.length > 0
+                ? extractNonThoughtText(chunkParts)
+                : (chunk.text ?? "");
+            if (!delta) {
+              continue;
+            }
 
-        const chunkParts = chunk.candidates?.[0]?.content?.parts;
-        const delta =
-          chunkParts && chunkParts.length > 0
-            ? extractNonThoughtText(chunkParts)
-            : (chunk.text ?? "");
-        if (!delta) {
-          continue;
-        }
-
-        const mapped = parser.push(delta);
-        if (mapped) {
-          if (ttftMs === null) {
-            ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+            const mapped = parser.push(delta);
+            if (mapped) {
+              if (ttftMs === null) {
+                ttftMs = Math.max(0, Math.round(performance.now() - startedAt));
+              }
+              synthesisEmitted = true;
+              emit("token", { text: mapped });
+            }
           }
-          emit("token", { text: mapped });
-        }
-      }
+
+          return true;
+        },
+      );
 
       const trailing = parser.flush();
       if (trailing) {
@@ -989,6 +1052,8 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
 
     await updateAgentTrace({
       traceId,
+      model: activeModel,
+      fallbackUsed,
       stepCount,
       toolCallsCount,
       topSimilarity: refusalDecision.topSimilarity,
@@ -1009,6 +1074,16 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
       strippedCount: citationResult.strippedCount,
     });
 
+    const finalMetrics = {
+      embeddingMs: totalEmbeddingMs,
+      retrievalMs: totalRetrievalMs,
+      ttftMs,
+      totalMs,
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      costUsd,
+    };
+
     emit("done", {
       traceId,
       executionMode: "agent",
@@ -1020,22 +1095,37 @@ export async function runAgentAsk(params: AgentRunParams): Promise<void> {
       cacheHit: anyCacheHit,
       stepCount,
       toolCallsCount,
-      metrics: {
-        embeddingMs: totalEmbeddingMs,
-        retrievalMs: totalRetrievalMs,
-        ttftMs,
-        totalMs,
-        inputTokens: totalInputTokens,
-        outputTokens: totalOutputTokens,
-        costUsd,
-      },
+      metrics: finalMetrics,
     });
+
+    return {
+      traceId,
+      executionMode: "agent",
+      retrievalMode,
+      modelUsed: activeModel,
+      fallbackUsed,
+      ...(fallbackReason ? { fallbackReason } : {}),
+      refused: false,
+      cacheHit: anyCacheHit,
+      stepCount,
+      toolCallsCount,
+      topSimilarity: refusalDecision.topSimilarity,
+      renderedText: citationResult.renderedText,
+      citations: citationResult.citations,
+      strippedCount: citationResult.strippedCount,
+      retrievedChunks: Array.from(allRetrievedChunks.values()),
+      toolNamesUsed,
+      proposedMemoCount: memoCreatedCount,
+      metrics: finalMetrics,
+    };
   } catch (error) {
     try {
       const totalMs = Math.max(0, Math.round(performance.now() - startedAt));
       const costUsd = computeTotalCostUsd();
       await updateAgentTrace({
         traceId,
+        model: activeModel,
+        fallbackUsed,
         stepCount,
         toolCallsCount,
         topSimilarity:
