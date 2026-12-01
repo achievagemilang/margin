@@ -1,6 +1,4 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
-
-# dependencies
+# Dependencies
 /node_modules
 /.pnp
 .pnp.*
@@ -10,33 +8,57 @@
 !.yarn/releases
 !.yarn/versions
 
-# testing
-/coverage
-
-# next.js
+# Next.js
 /.next/
 /out/
-
-# production
 /build
 
-# misc
-.DS_Store
-*.pem
+# TypeScript
+*.tsbuildinfo
+next-env.d.ts
 
-# debug
+# Environment & Secrets (keep .env.example tracked)
+.env
+.env*
+!.env.example
+*.pem
+*.key
+
+# Testing & Eval Outputs
+/coverage
+/playwright-report
+/test-results
+/.eval-results/
+
+# Logs & Runtime Temp Files
+logs/
+*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
+*.pid
+*.seed
+*.pid.lock
+tmp/
+.tmp/
 
-# env files (can opt-in for committing if needed)
-.env*
-!.env.example
+# Local Database / Docker Bind Mounts (named volume is default, guard local mounts too)
+/pgdata/
+*.sqlite
+*.sqlite3
 
-# vercel
+# Deployment / Tooling
 .vercel
+.qstash/
 
-# typescript
-*.tsbuildinfo
-next-env.d.ts
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+*~
