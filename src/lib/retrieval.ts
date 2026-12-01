@@ -220,7 +220,10 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
       await client.query("SET LOCAL hnsw.iterative_scan = 'relaxed_order'");
 
       const sql = `
-        WITH vector_candidates AS (
+        WITH fts_query AS (
+          SELECT NULLIF(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery AS q
+        ),
+        vector_candidates AS (
           SELECT
             id,
             ROW_NUMBER() OVER (ORDER BY embedding <=> $1::vector(768) ASC) AS v_rank
@@ -232,15 +235,17 @@ export async function hybridSearch(params: HybridSearchParams): Promise<Retrieve
         ),
         fts_candidates AS (
           SELECT
-            id,
-            ts_rank_cd(fts, websearch_to_tsquery('english', $2)) AS fts_score,
+            c.id,
+            ts_rank_cd(c.fts, fq.q) AS fts_score,
             ROW_NUMBER() OVER (
-              ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', $2)) DESC
+              ORDER BY ts_rank_cd(c.fts, fq.q) DESC
             ) AS f_rank
-          FROM chunks
-          WHERE workspace_id = $3
-            AND access_level = ANY($4::text[])
-            AND fts @@ websearch_to_tsquery('english', $2)
+          FROM chunks c
+          CROSS JOIN fts_query fq
+          WHERE fq.q IS NOT NULL
+            AND c.workspace_id = $3
+            AND c.access_level = ANY($4::text[])
+            AND c.fts @@ fq.q
           ORDER BY fts_score DESC
           LIMIT $5
         ),
@@ -349,7 +354,7 @@ export async function vectorSearch(params: VectorSearchParams): Promise<Retrieve
 }
 
 /**
- * Pure PostgreSQL full-text search using `websearch_to_tsquery('english', $1)`
+ * Pure PostgreSQL full-text search using OR-lexeme `plainto_tsquery('english', $1)`
  * with pre-ranking SQL ACL filtering.
  */
 export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk[]> {
@@ -357,23 +362,28 @@ export async function ftsSearch(params: FtsSearchParams): Promise<RetrievedChunk
   const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 5)));
 
   const sql = `
-    WITH ranked AS (
+    WITH fts_query AS (
+      SELECT NULLIF(replace(plainto_tsquery('english', $1)::text, ' & ', ' | '), '')::tsquery AS q
+    ),
+    ranked AS (
       SELECT
-        id,
-        source_id,
-        workspace_id,
-        access_level,
-        chunk_index,
-        locator,
-        content,
-        ts_rank_cd(fts, websearch_to_tsquery('english', $1)) AS fts_score,
+        c.id,
+        c.source_id,
+        c.workspace_id,
+        c.access_level,
+        c.chunk_index,
+        c.locator,
+        c.content,
+        ts_rank_cd(c.fts, fq.q) AS fts_score,
         ROW_NUMBER() OVER (
-          ORDER BY ts_rank_cd(fts, websearch_to_tsquery('english', $1)) DESC
+          ORDER BY ts_rank_cd(c.fts, fq.q) DESC
         ) AS f_rank
-      FROM chunks
-      WHERE workspace_id = $2
-        AND access_level = ANY($3::text[])
-        AND fts @@ websearch_to_tsquery('english', $1)
+      FROM chunks c
+      CROSS JOIN fts_query fq
+      WHERE fq.q IS NOT NULL
+        AND c.workspace_id = $2
+        AND c.access_level = ANY($3::text[])
+        AND c.fts @@ fq.q
       ORDER BY fts_score DESC
       LIMIT $4
     )

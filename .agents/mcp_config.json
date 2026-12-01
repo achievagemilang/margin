@@ -1,8 +1,5 @@
 {
   "mcpServers": {
-    "upstash": {
-      "serverUrl": "https://mcp.upstash.com/mcp?features=redis,qstash_workflow"
-    },
     "context7": {
       "serverUrl": "https://mcp.context7.com/mcp"
     }

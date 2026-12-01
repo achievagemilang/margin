@@ -6,7 +6,7 @@ globs: "db/**/*.sql, src/lib/retrieval.ts, src/lib/db.ts"
 # SQL & Hybrid RAG Retrieval Rules
 
 1. **Parameterized SQL Only:** Always use positional placeholders (`$1`, `$2`, ...) via `pg` query parameters. Never interpolate user input, workspace IDs, access levels, or query strings into SQL text. Never introduce an ORM (Prisma, Drizzle, etc.).
-2. **FTS Query Parsing:** Always parse free-text queries with `websearch_to_tsquery('english', $2)` (never `to_tsquery`, which throws on malformed user punctuation/operators).
+2. **FTS Query Parsing:** Always parse free-text queries into OR-lexeme `tsquery` using `NULLIF(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery` (via a CTE or lateral expression, guarding `IS NOT NULL`) so natural-language multi-word queries match chunks containing any subset of query lexemes while empty or stopword-only inputs safely resolve to `NULL` (never `to_tsquery`, which throws on malformed user punctuation/operators, and never default AND-based `websearch_to_tsquery` for natural-language questions).
 3. **Permission Isolation Inside Every CTE (Pre-Ranking):**
    - Resolve `allowedAccessLevels: ('public' | 'private')[]` from server context and **fail closed** (return empty or throw before querying) if `workspaceId` is blank or `allowedAccessLevels.length === 0`.
    - Filter `workspace_id = $... AND access_level = ANY($...::text[])` inside **both** `vector_candidates` and `fts_candidates` CTEs *before* `ORDER BY ... LIMIT` and before Reciprocal Rank Fusion (RRF).
