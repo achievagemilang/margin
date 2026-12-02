@@ -55,7 +55,8 @@ Populated from [`evals/v1-baseline.json`](./evals/v1-baseline.json) and [`evals/
 | **Cost per 1K Queries (USD)** | $0.1685 -> **$0.1418** | $0.1719 -> **$0.1433** | $0.4103 -> $0.5189 | $0.4010 -> $0.4871 | Documented & budgeted |
 | **Fallbacks (CB Short-Circuits)** | 0 (0 CB) | 0 (0 CB) | 18 (0 CB)\*\* | 18 (0 CB)\*\* | Tracked per cell |
 
-- \* `v1-baseline` ran against local Docker Postgres (`localhost:5433`, ~1ms DB RTT); `v2-calibrated` ran against remote Neon Postgres (`us-east-1`, ~250–300ms RTT per query from local machine).
+- **Live Vercel Production (`prod-v2-calibrated` via `POST /api/eval/run`):** `workflow + hybrid` achieved **100.0%** across all gates at **`P50 = 1,046ms / P95 = 1,549ms`** (`$0.1443/1K`, vs. `5,241ms` P95 in `prod-v1-pilot`); `workflow + vector` achieved **100.0%** at **`P50 = 881ms / P95 = 1,239ms`** (`$0.1419/1K`).
+- \* `v1-baseline` ran against local Docker Postgres (`localhost:5433`, ~1ms DB RTT); `v2-calibrated` ran from local CLI against remote Neon Postgres (`us-east-1`, ~250–300ms RTT per query). Co-located Vercel -> Neon runs (`prod-v2-calibrated`) bring Workflow P95 down to **`1,239–1,549ms`**.
 - \*\* Live `v2-calibrated` telemetry revealed HTTP `429 RESOURCE_EXHAUSTED` from `gemini-3.8-flash` bypassing the `503`-only cooldown; `isCircuitBreakerGeminiError()` now trips the 60s circuit breaker on both `503` and `429`.
 
 ---

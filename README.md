@@ -66,9 +66,12 @@ Evaluated across the frozen 18-case golden suite in `workspace_id = 'eval'` (`lo
 | `agent + vector` | 77.8% -> **100.0%** | **100.0%** | 0.0% -> **100.0%** | **0.0%** | 100.0% -> **100.0%** | **100% / 100%** | **100.0%** | 7,941ms -> 11,053ms\*\* | $0.4103 -> $0.5189 | 18 (0 CB)\*\* |
 | `agent + hybrid` | 77.8% -> **100.0%** | **100.0%** | 0.0% -> **100.0%** | **0.0%** | 100.0% -> **100.0%** | **100% / 100%** | **100.0%** | 7,943ms -> 10,078ms\*\* | $0.4010 -> $0.4871 | 18 (0 CB)\*\* |
 
-- **All 6 Release Gates PASS on v2:** ACL Isolation `100%`, Prompt Injection Defense `100%`, Citation Validity `100%`, Stripped Citations `0` (across all 72 evaluations), Workflow Refusal Zero Generation Tokens `PASS`, Hybrid Recall@5 >= Vector Recall@5 `PASS`, plus **5/5 HTTP ACL smoke checks PASS**.
-- \* `v1-baseline` executed against local Docker Postgres (`localhost:5433`, ~1ms DB RTT); `v2-calibrated` executed against remote Neon Postgres (`us-east-1` from `+07:00`, ~250–300ms DB RTT per query).
-- \*\* `v2-calibrated` captured `0 CB` hits because `gemini-3.8-flash` returned HTTP `429 RESOURCE_EXHAUSTED` before the circuit-breaker trigger was extended to cover both `503` and `429` (see Highlight #3 below). Live production runs (`prod-v2-calibrated`) slot automatically into the `/eval` comparison view alongside `v1-baseline` and `v2-calibrated`.
+- **All 6 Release Gates PASS on v2:** ACL Isolation `100%`, Prompt Injection Defense `100%`, Citation Validity `100%`, Stripped Citations `0` (across all 72 evaluations), Workflow Refusal Zero Generation Tokens `PASS`, Hybrid Recall@5 >= Vector Recall@5 `PASS`, plus **5/5 HTTP ACL smoke checks** and **13/13 live `verify:prod` checks PASS**.
+- **Live Vercel Production (`prod-v2-calibrated` on `margin.achievagemilang.dev`):**
+  - `workflow + hybrid`: **100.0%** across all gates, **`P50 = 1,046ms / P95 = 1,549ms`** (down from `5,241ms` P95 in `prod-v1-pilot`), **`$0.1443 / 1K`**.
+  - `workflow + vector`: **100.0%** across all gates, **`P50 = 881ms / P95 = 1,239ms`**, **`$0.1419 / 1K`**.
+- \* `v1-baseline` executed against local Docker Postgres (`localhost:5433`, ~1ms DB RTT); `v2-calibrated` executed from local CLI against remote Neon Postgres (`us-east-1`, ~250–300ms DB RTT per query). When co-located on Vercel -> Neon (`prod-v2-calibrated`), Workflow P95 drops to **`1,239–1,549ms`**.
+- \*\* `v2-calibrated` captured `0 CB` hits because `gemini-3.8-flash` returned HTTP `429 RESOURCE_EXHAUSTED` before the circuit-breaker trigger was extended to cover both `503` and `429` (see Highlight #3 below). Live `prod-v2-calibrated` and `v2-calibrated` runs are both inspectable side-by-side against `v1-baseline` on [`/eval`](https://margin.achievagemilang.dev/eval).
 
 ---
 
