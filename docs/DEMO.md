@@ -1,13 +1,13 @@
 # Margin — 3-Minute Live Demo Runbook
 
-**Target URL:** [https://margin-second-brain.vercel.app](https://margin-second-brain.vercel.app)  
+**Target URL:** [https://margin.achievagemilang.dev](https://margin.achievagemilang.dev)  
 **Seeded Workspace:** `default` (4 public Markdown architecture/policy docs, 1 timestamped Andrej Karpathy YouTube transcript, and 1 restricted `private` FDE escalation runbook canary from [`src/lib/demo/corpus.ts`](../src/lib/demo/corpus.ts)).
 
 ---
 
 ## Pre-Flight (15 seconds before presenting)
 
-1. Open [https://margin-second-brain.vercel.app](https://margin-second-brain.vercel.app) in a clean browser tab.
+1. Open [https://margin.achievagemilang.dev](https://margin.achievagemilang.dev) in a clean browser tab.
 2. Confirm the top-right access badge reads **`Public · default`** (`ACL: public only`).
 3. Confirm the Ask controls default to **`Fast Workflow`**, **`Hybrid RRF`**, and **`Source: All Sources`**.
 4. Keep your production `MARGIN_ADMIN_TOKEN` on your clipboard (never displayed on screen—the input field is masked `type="password"` and stored only in `sessionStorage`).

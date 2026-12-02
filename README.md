@@ -2,7 +2,7 @@
 
 Margin is a cited, permission-isolated RAG and bounded-agent knowledge workspace engineered for Forward Deployed Engineers (FDEs) and technical teams. Every answer is grounded in retrieved PostgreSQL chunks with real-time inline `[1]` citations, a calibrated `0.60` pre-LLM refusal gate (`0` generation tokens on weak evidence), human-in-the-loop (HITL) approval for write actions, and an immutable audit log.
 
-- **Live Production App:** [https://margin-second-brain.vercel.app](https://margin-second-brain.vercel.app)
+- **Live Production App:** [https://margin.achievagemilang.dev](https://margin.achievagemilang.dev)
 - **Docs:** [Product Specs (`SPECS.md`)](./SPECS.md) · [Architecture & Scaling (`ARCHITECTURE.md`)](./ARCHITECTURE.md) · [Production Runbook (`docs/DEPLOYMENT.md`)](./docs/DEPLOYMENT.md) · [3-Minute Live Demo Script (`docs/DEMO.md`)](./docs/DEMO.md)
 
 ---
