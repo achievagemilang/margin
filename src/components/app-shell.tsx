@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -78,11 +79,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="flex items-center gap-6">
             <Link
               href="/"
-              className="flex items-baseline gap-2 text-stone-900 transition-opacity hover:opacity-80"
+              className="flex items-center gap-2.5 text-stone-900 transition-opacity hover:opacity-80"
             >
-              <span className="text-lg font-semibold tracking-tight">Margin</span>
-              <span className="hidden rounded border border-stone-300 bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-stone-600 sm:inline-block">
-                FDE Edition
+              <Image
+                src="/margin-icon.png"
+                alt="Margin logo"
+                width={26}
+                height={26}
+                className="h-6.5 w-6.5 rounded-md shadow-xs"
+                priority
+              />
+              <span className="flex items-baseline gap-2">
+                <span className="text-lg font-semibold tracking-tight">Margin</span>
+                <span className="hidden rounded border border-stone-300 bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-stone-600 sm:inline-block">
+                  FDE Edition
+                </span>
               </span>
             </Link>
 
