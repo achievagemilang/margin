@@ -1,10 +1,16 @@
 import { Redis } from "@upstash/redis";
 
+export interface FixedWindowIncrementResult {
+  count: number;
+  ttlSeconds: number;
+}
+
 export interface MarginCacheClient {
   readonly isEnabled: boolean;
   get<T>(key: string): Promise<T | null>;
   set<T>(key: string, value: T, ttlSeconds?: number): Promise<"OK" | null>;
   del(...keys: string[]): Promise<number>;
+  incrementWindow(key: string, windowSeconds: number): Promise<FixedWindowIncrementResult | null>;
 }
 
 const noopClient: MarginCacheClient = {
@@ -22,6 +28,14 @@ const noopClient: MarginCacheClient = {
   async del(..._keys: string[]): Promise<number> {
     void _keys;
     return 0;
+  },
+  async incrementWindow(
+    _key: string,
+    _windowSeconds: number,
+  ): Promise<FixedWindowIncrementResult | null> {
+    void _key;
+    void _windowSeconds;
+    return null;
   },
 };
 
@@ -58,6 +72,29 @@ export function getRedisClient(): MarginCacheClient {
     async del(...keys: string[]): Promise<number> {
       if (keys.length === 0) return 0;
       return redis.del(...keys);
+    },
+    async incrementWindow(
+      key: string,
+      windowSeconds: number,
+    ): Promise<FixedWindowIncrementResult | null> {
+      const safeWindow = Math.max(1, Math.floor(windowSeconds));
+      const pipeline = redis.pipeline();
+      pipeline.incr(key);
+      pipeline.ttl(key);
+      const [rawCount, rawTtl] = await pipeline.exec<[number, number]>();
+      const count = Number(rawCount);
+      let ttlSeconds = Number(rawTtl);
+
+      if (!Number.isFinite(count)) {
+        return null;
+      }
+
+      if (count === 1 || !Number.isFinite(ttlSeconds) || ttlSeconds < 0) {
+        await redis.expire(key, safeWindow);
+        ttlSeconds = safeWindow;
+      }
+
+      return { count, ttlSeconds };
     },
   };
 

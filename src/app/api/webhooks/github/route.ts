@@ -9,6 +9,8 @@ import { ApiError, handleRouteError } from "@/lib/http";
 import type { AccessLevel } from "@/lib/retrieval";
 import { triggerIngestWorkflow } from "@/lib/workflow";
 
+export const maxDuration = 60;
+
 const ZERO_SHA_REGEX = /^0{40}$/;
 const FULL_NAME_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 

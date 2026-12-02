@@ -16,6 +16,85 @@ export const DEFAULT_EMBEDDING_CACHE_TTL_SECONDS = 86_400; // 24 hours
 export const DEFAULT_EMBEDDING_MODEL = "gemini-embedding-2";
 export const DEFAULT_AGENT_MODEL = "gemini-3.8-flash";
 export const DEFAULT_WORKFLOW_MODEL = "gemini-3.5-flash-lite";
+export const DEFAULT_AGENT_503_COOLDOWN_MS = 60_000;
+
+declare global {
+  var __marginModelCooldownUntil: Map<string, number> | undefined;
+}
+
+function getModelCooldownMap(): Map<string, number> {
+  if (!globalThis.__marginModelCooldownUntil) {
+    globalThis.__marginModelCooldownUntil = new Map<string, number>();
+  }
+  return globalThis.__marginModelCooldownUntil;
+}
+
+export function getAgent503CooldownMs(): number {
+  const raw = process.env.GEMINI_AGENT_503_COOLDOWN_MS?.trim();
+  if (!raw) {
+    return DEFAULT_AGENT_503_COOLDOWN_MS;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_AGENT_503_COOLDOWN_MS;
+  }
+  return Math.min(300_000, parsed);
+}
+
+/**
+ * Returns true specifically for persistent HTTP 503 / UNAVAILABLE upstream errors
+ * that should trip the short in-memory circuit-breaker cooldown.
+ */
+export function isServiceUnavailableGeminiError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const status = (error as { status?: unknown }).status;
+  if (status === 503) {
+    return true;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : "";
+  return message.includes("UNAVAILABLE") || message.includes('"code":503');
+}
+
+export function getModelCooldownRemainingMs(model: string, nowMs: number = Date.now()): number {
+  const map = getModelCooldownMap();
+  const expiresAt = map.get(model);
+  if (expiresAt === undefined) {
+    return 0;
+  }
+  const remaining = expiresAt - nowMs;
+  if (remaining <= 0) {
+    map.delete(model);
+    return 0;
+  }
+  return remaining;
+}
+
+export function isModelInCooldown(model: string, nowMs: number = Date.now()): boolean {
+  return getModelCooldownRemainingMs(model, nowMs) > 0;
+}
+
+export function tripModel503Cooldown(
+  model: string,
+  durationMs: number = getAgent503CooldownMs(),
+  nowMs: number = Date.now(),
+): number {
+  if (durationMs <= 0) {
+    return 0;
+  }
+  getModelCooldownMap().set(model, nowMs + durationMs);
+  return durationMs;
+}
+
+export function resetModelCooldownsForTesting(): void {
+  getModelCooldownMap().clear();
+}
 
 export type AgentThinkingLevel = "LOW" | "MEDIUM" | "HIGH";
 

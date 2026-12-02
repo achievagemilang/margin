@@ -4,28 +4,63 @@ declare global {
   var __marginPgPool: Pool | undefined;
 }
 
-function buildPoolConfig(): PoolConfig {
-  const connectionString = process.env.DATABASE_URL;
-  if (!connectionString) {
+const DEFAULT_SERVERLESS_POOL_MAX = 5;
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "postgres"]);
+
+function parsePoolMax(): number {
+  const raw = process.env.PG_POOL_MAX?.trim();
+  if (!raw) {
+    return DEFAULT_SERVERLESS_POOL_MAX;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_SERVERLESS_POOL_MAX;
+  }
+  return Math.min(20, parsed);
+}
+
+export function buildPoolConfig(connectionStringOverride?: string): PoolConfig {
+  const rawConnectionString = (connectionStringOverride ?? process.env.DATABASE_URL)?.trim();
+  if (!rawConnectionString) {
     throw new Error("DATABASE_URL is not set. Configure it in .env.local or your environment.");
   }
 
-  const isLocalHost =
-    connectionString.includes("localhost") ||
-    connectionString.includes("127.0.0.1") ||
-    connectionString.includes("@postgres:");
+  let parsedUrl: URL | null = null;
+  try {
+    parsedUrl = new URL(rawConnectionString);
+  } catch {
+    parsedUrl = null;
+  }
+
+  const hostname = parsedUrl?.hostname.toLowerCase() ?? "";
+  const sslMode = parsedUrl?.searchParams.get("sslmode")?.trim().toLowerCase() ?? "";
+  const isLocalHost = LOCAL_HOSTNAMES.has(hostname);
 
   const requiresSsl =
-    connectionString.includes("sslmode=require") ||
-    connectionString.includes("sslmode=verify-full") ||
-    (!isLocalHost && !connectionString.includes("sslmode=disable"));
+    sslMode === "require" ||
+    sslMode === "verify-ca" ||
+    sslMode === "verify-full" ||
+    (!isLocalHost && sslMode !== "disable");
+
+  let effectiveConnectionString = rawConnectionString;
+  if (requiresSsl && parsedUrl && parsedUrl.searchParams.has("sslmode")) {
+    // Strip sslmode from the URL passed to pg.Pool so pg-connection-string does not
+    // override our explicit `ssl: { rejectUnauthorized }` setting below.
+    const cleanUrl = new URL(parsedUrl.toString());
+    cleanUrl.searchParams.delete("sslmode");
+    effectiveConnectionString = cleanUrl.toString();
+  }
+
+  const rejectUnauthorized =
+    (process.env.PG_SSL_REJECT_UNAUTHORIZED ?? "true").trim().toLowerCase() !== "false";
 
   return {
-    connectionString,
-    max: 10,
-    idleTimeoutMillis: 30_000,
+    connectionString: effectiveConnectionString,
+    max: parsePoolMax(),
+    idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 10_000,
-    ...(requiresSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    allowExitOnIdle: true,
+    ...(requiresSsl ? { ssl: { rejectUnauthorized } } : {}),
   };
 }
 

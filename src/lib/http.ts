@@ -4,16 +4,23 @@ import { ZodError } from "zod";
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly headers?: Record<string, string>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, headers?: Record<string, string>) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.headers = headers;
   }
 }
 
-export function jsonError(status: number, code: string, message: string): NextResponse {
+export function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  headers?: Record<string, string>,
+): NextResponse {
   return NextResponse.json(
     {
       error: {
@@ -21,7 +28,7 @@ export function jsonError(status: number, code: string, message: string): NextRe
         message,
       },
     },
-    { status },
+    { status, ...(headers ? { headers } : {}) },
   );
 }
 
@@ -37,7 +44,7 @@ export function handleRouteError(error: unknown, contextLabel?: string): NextRes
   }
 
   if (error instanceof ApiError) {
-    return jsonError(error.status, error.code, error.message);
+    return jsonError(error.status, error.code, error.message, error.headers);
   }
 
   if (error instanceof ZodError) {

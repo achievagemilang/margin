@@ -8,7 +8,14 @@ import { chunkPdf, UnprocessablePdfError } from "@/lib/chunkers/pdf";
 import { chunkYoutube, YoutubeTranscriptError } from "@/lib/chunkers/youtube";
 import { query, withTransaction } from "@/lib/db";
 import { toPgVectorLiteral, type AccessLevel } from "@/lib/retrieval";
-import { ingestWorkflowPayloadSchema, type IngestWorkflowPayload } from "@/lib/workflow";
+import {
+  getConfiguredWorkflowBaseUrl,
+  ingestWorkflowPayloadSchema,
+  verifyProductionQstashRequest,
+  type IngestWorkflowPayload,
+} from "@/lib/workflow";
+
+export const maxDuration = 60;
 
 const EMBED_BATCH_SIZE = 10;
 const GITHUB_FETCH_TIMEOUT_MS = 10_000;
@@ -133,7 +140,9 @@ async function markSourceFailedAndCleanup(sourceId: string, errorMessage: string
   });
 }
 
-export const { POST } = serve<IngestWorkflowPayload>(
+const configuredWorkflowBaseUrl = getConfiguredWorkflowBaseUrl();
+
+const { POST: workflowPost } = serve<IngestWorkflowPayload>(
   async (context) => {
     const parsedPayload = ingestWorkflowPayloadSchema.safeParse(context.requestPayload);
     if (!parsedPayload.success) {
@@ -439,6 +448,7 @@ export const { POST } = serve<IngestWorkflowPayload>(
     };
   },
   {
+    ...(configuredWorkflowBaseUrl ? { baseUrl: configuredWorkflowBaseUrl } : {}),
     async failureFunction({ context, failStatus, failResponse }) {
       const parsed = ingestWorkflowPayloadSchema.safeParse(context.requestPayload);
       if (parsed.success) {
@@ -451,3 +461,11 @@ export const { POST } = serve<IngestWorkflowPayload>(
     },
   },
 );
+
+export async function POST(request: Request): Promise<Response> {
+  const verificationError = await verifyProductionQstashRequest(request);
+  if (verificationError) {
+    return verificationError;
+  }
+  return workflowPost(request);
+}

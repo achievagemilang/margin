@@ -5,6 +5,9 @@ import { formatSseEvent, type AskSseEventMap } from "@/lib/ask/sse";
 import { runWorkflowAsk } from "@/lib/ask/workflow-runner";
 import { resolveAuthContext } from "@/lib/auth";
 import { ApiError, handleRouteError } from "@/lib/http";
+import { enforcePublicRateLimit } from "@/lib/rate-limit";
+
+export const maxDuration = 60;
 
 const askRequestSchema = z.object({
   query: z.string().trim().min(1, "Query must not be empty.").max(2000),
@@ -19,6 +22,7 @@ export async function POST(request: Request): Promise<Response> {
 
   try {
     auth = resolveAuthContext(request);
+    await enforcePublicRateLimit(request, auth, "ask");
 
     let rawJson: unknown;
     try {

@@ -7,8 +7,11 @@ import { assertCanWriteAccessLevel, resolveAuthContext } from "@/lib/auth";
 import { normalizeYoutubeUrl } from "@/lib/chunkers/youtube";
 import { query, withTransaction } from "@/lib/db";
 import { ApiError, handleRouteError } from "@/lib/http";
+import { enforcePublicRateLimit } from "@/lib/rate-limit";
 import type { AccessLevel } from "@/lib/retrieval";
 import { triggerIngestWorkflow } from "@/lib/workflow";
+
+export const maxDuration = 60;
 
 export const MAX_PDF_BYTES = 4 * 1024 * 1024; // 4 MB (fits within Vercel Hobby 4.5 MB limit)
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
@@ -142,6 +145,19 @@ export async function GET(request: Request): Promise<NextResponse> {
 export async function POST(request: Request): Promise<NextResponse> {
   try {
     const auth = resolveAuthContext(request);
+
+    const publicUploadsEnabled =
+      (process.env.PUBLIC_UPLOADS_ENABLED ?? "true").trim().toLowerCase() !== "false";
+    if (!publicUploadsEnabled && !auth.isAdmin) {
+      throw new ApiError(
+        403,
+        "PUBLIC_UPLOADS_DISABLED",
+        "Public uploads are currently disabled. Authenticate with an admin token to ingest sources.",
+      );
+    }
+
+    await enforcePublicRateLimit(request, auth, "sources");
+
     const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
 
     let requestedSourceId: string | undefined;

@@ -15,9 +15,12 @@ import {
   getAgentFallbackModel,
   getAgentModel,
   getGenAIClient,
+  getModelCooldownRemainingMs,
   isAgentFallbackEnabled,
   isRetryableGeminiError,
+  isServiceUnavailableGeminiError,
   sanitizeContentsForModelSwitch,
+  tripModel503Cooldown,
   withGeminiRetry,
   type AgentThinkingLevel,
 } from "../ai";
@@ -383,6 +386,7 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
   let activeModel = primaryAgentModel;
   let fallbackUsed = false;
   let fallbackReason: string | undefined;
+  let fallbackStepEmitted = false;
 
   let hasPrivateChunkInRun = false;
   let memoCreatedCount = 0;
@@ -437,6 +441,25 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
     return `Transient upstream error from ${primaryAgentModel}`;
   }
 
+  function switchToFallbackModel(reason: string): void {
+    fallbackUsed = true;
+    fallbackReason = reason;
+    activeModel = fallbackAgentModel;
+    contents = sanitizeContentsForModelSwitch(contents);
+
+    if (!fallbackStepEmitted) {
+      fallbackStepEmitted = true;
+      emit("step", {
+        stepNumber: Math.max(1, stepCount),
+        toolName: "model_fallback",
+        status: "OK",
+        args: { from: primaryAgentModel, to: fallbackAgentModel },
+        summary: `${reason}; switched cleanly to ${fallbackAgentModel}.`,
+        durationMs: 0,
+      });
+    }
+  }
+
   async function callAgentModelWithFallback<T>(
     invoke: (model: string, turnContents: Content[], timeoutMs: number) => Promise<T>,
   ): Promise<{ result: T; modelUsed: string }> {
@@ -444,6 +467,22 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
       !fallbackUsed && fallbackEnabled && fallbackAgentModel !== activeModel;
 
     if (!canFallback) {
+      const result = await withGeminiRetry(
+        () => invoke(activeModel, contents, 25_000),
+        { maxAttempts: 3, baseDelayMs: 1_000, maxDelayMs: 4_000 },
+      );
+      return { result, modelUsed: activeModel };
+    }
+
+    const cooldownRemainingMs = getModelCooldownRemainingMs(activeModel);
+    if (cooldownRemainingMs > 0) {
+      const remainingSec = Math.max(1, Math.ceil(cooldownRemainingMs / 1_000));
+      const cooldownReason = `503 circuit-breaker cooldown active for ${primaryAgentModel} (${remainingSec}s remaining)`;
+      console.warn(
+        `[runAgentAsk] ${cooldownReason}; routing directly to ${fallbackAgentModel} for trace ${traceId}.`,
+      );
+      switchToFallbackModel(cooldownReason);
+
       const result = await withGeminiRetry(
         () => invoke(activeModel, contents, 25_000),
         { maxAttempts: 3, baseDelayMs: 1_000, maxDelayMs: 4_000 },
@@ -462,22 +501,15 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
         throw primaryError;
       }
 
-      fallbackUsed = true;
-      fallbackReason = describeRetryableError(primaryError);
-      console.warn(
-        `[runAgentAsk] ${fallbackReason}; falling back stickily to ${fallbackAgentModel} for trace ${traceId}.`,
-      );
-      activeModel = fallbackAgentModel;
-      contents = sanitizeContentsForModelSwitch(contents);
+      if (isServiceUnavailableGeminiError(primaryError)) {
+        tripModel503Cooldown(primaryAgentModel);
+      }
 
-      emit("step", {
-        stepNumber: Math.max(1, stepCount),
-        toolName: "model_fallback",
-        status: "OK",
-        args: { from: primaryAgentModel, to: fallbackAgentModel },
-        summary: `${fallbackReason}; switched cleanly to ${fallbackAgentModel}.`,
-        durationMs: 0,
-      });
+      const reason = describeRetryableError(primaryError);
+      console.warn(
+        `[runAgentAsk] ${reason}; falling back stickily to ${fallbackAgentModel} for trace ${traceId}.`,
+      );
+      switchToFallbackModel(reason);
 
       const result = await withGeminiRetry(
         () => invoke(activeModel, contents, 25_000),
