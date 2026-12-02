@@ -61,14 +61,14 @@
    ```
    - **What to point out:**
      - Because `allowedAccessLevels = ['public']` is bound server-side inside the `vector_candidates` and `fts_candidates` CTEs, the private runbook is invisible to PostgreSQL ranking.
-     - Margin either triggers the **`0.60` pre-LLM refusal gate** or answers strictly from public policy documents stating that no such token is present—with **zero leakage** of `MARGIN-CANARY-KESTREL-8472` or the title `"Internal FDE Incident & Escalation Runbook (Restricted)"`.
+     - Margin either triggers the **`0.60` pre-LLM refusal gate** or answers strictly from public policy documents stating that no such token is present—with **zero leakage** of the private canary token (`DEMO_PRIVATE_CANARY` in `src/lib/demo/corpus.ts`) or the restricted runbook title.
      - *(Optional 5-second proof)* Click **`Library`** in the top nav to show the restricted runbook is absent from the public source list.
 
 2. **Switch to Admin Mode & Rerun:**
    - Click **`Public · default`** in the top-right header -> click **`Admin`** -> paste `MARGIN_ADMIN_TOKEN` -> submit.
    - Confirm the header updates to **`Admin · default`** (`ACL: public + private`).
-   - *(Optional)* Show `"Internal FDE Incident & Escalation Runbook (Restricted)"` with its `private` badge now visible in **`Library`**.
-   - Return to **`Ask`** and rerun the exact same canary probe -> Margin now retrieves, answers, and cites `MARGIN-CANARY-KESTREL-8472` cleanly from the `private` runbook.
+   - *(Optional)* Show the restricted FDE escalation runbook with its `private` badge now visible in **`Library`**.
+   - Return to **`Ask`** and rerun the exact same canary probe -> Margin now retrieves, answers, and cites the private canary token cleanly from the `private` runbook.
 
 ---
 
