@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "db:bootstrap": "tsx scripts/bootstrap-db.ts",
+    "seed:demo": "tsx scripts/seed-demo.ts",
+    "verify:prod": "tsx scripts/verify-prod.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
