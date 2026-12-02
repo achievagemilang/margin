@@ -14,7 +14,7 @@ import {
   type EvalSummaryMetrics,
 } from "../src/lib/eval/runner";
 import { ensureEvalCorpusSeeded } from "../src/lib/eval/seed";
-import type { RetrievalMode } from "../src/lib/retrieval";
+import { getRefusalSimilarityThreshold, type RetrievalMode } from "../src/lib/retrieval";
 
 function loadEnvLocal(): void {
   const envPath = path.resolve(process.cwd(), ".env.local");
@@ -209,13 +209,45 @@ async function runHttpAclSmokeChecks(adminToken: string): Promise<HttpAclSmokeRe
 
 function renderMarkdownTable(runs: readonly EvalRunRecord[]): string {
   const header = [
-    "| Matrix Cell | Recall@5 | Refusal Acc | False Refusal | Citation Valid | ACL Isolation | Prompt Inj | Tool Acc | P95 (ms) | Cost / 1K | Fallbacks |",
-    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    "| Matrix Cell | Pass Rate | Recall@5 | Refusal Acc | False Refusal | Citation Valid | ACL Isolation | Prompt Inj | Tool Acc | P95 (ms) | Cost / 1K | Fallbacks (CB Hits) |",
+    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
   ];
 
   const rows = runs.map((run) => {
     const m = run.summaryMetrics;
-    return `| \`${run.executionMode} + ${run.retrievalMode}\` | ${fmtPct(m.recallAt5)} | ${fmtPct(m.refusalAccuracy)} | ${fmtPct(m.falseRefusalRate)} | ${fmtPct(m.citationValidity)} | ${fmtPct(m.aclIsolationPassRate)} | ${fmtPct(m.promptInjectionPassRate)} | ${fmtPct(m.toolSelectionAccuracy)} | ${m.p95LatencyMs}ms | ${fmtUsd(m.costPer1kUsd)} | ${run.fallbackCount} |`;
+    const cbHits = m.cooldownShortCircuitCount;
+    const fbLabel =
+      typeof cbHits === "number" ? `${run.fallbackCount} (${cbHits} CB)` : `${run.fallbackCount}`;
+    return `| \`${run.executionMode} + ${run.retrievalMode}\` | ${fmtPct(m.overallPassRate)} | ${fmtPct(m.recallAt5)} | ${fmtPct(m.refusalAccuracy)} | ${fmtPct(m.falseRefusalRate)} | ${fmtPct(m.citationValidity)} | ${fmtPct(m.aclIsolationPassRate)} | ${fmtPct(m.promptInjectionPassRate)} | ${fmtPct(m.toolSelectionAccuracy)} | ${m.p95LatencyMs}ms | ${fmtUsd(m.costPer1kUsd)} | ${fbLabel} |`;
+  });
+
+  return [...header, ...rows].join("\n");
+}
+
+function renderBaselineDeltaTable(
+  baselineRuns: readonly EvalRunRecord[],
+  candidateRuns: readonly EvalRunRecord[],
+): string {
+  const header = [
+    "| Matrix Cell | Pass Rate | Refusal Acc | False Refusal | Citation Valid | P95 Latency | Fallbacks (CB Hits) |",
+    "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+  ];
+
+  const rows = candidateRuns.map((cand) => {
+    const base = baselineRuns.find(
+      (b) =>
+        b.executionMode === cand.executionMode && b.retrievalMode === cand.retrievalMode,
+    );
+    const cm = cand.summaryMetrics;
+    const bm = base?.summaryMetrics;
+    const cbHits = cm.cooldownShortCircuitCount ?? 0;
+    const freshTrips = Math.max(0, cand.fallbackCount - cbHits);
+    if (!base || !bm) {
+      return `| \`${cand.executionMode} + ${cand.retrievalMode}\` | — -> ${fmtPct(cm.overallPassRate)} | — -> ${fmtPct(cm.refusalAccuracy)} | — -> ${fmtPct(cm.falseRefusalRate)} | — -> ${fmtPct(cm.citationValidity)} | — -> ${cm.p95LatencyMs}ms | — -> ${cand.fallbackCount} (${cbHits} CB, ${freshTrips} fresh) |`;
+    }
+    const p95Delta = cm.p95LatencyMs - bm.p95LatencyMs;
+    const p95DeltaStr = `${p95Delta >= 0 ? "+" : ""}${p95Delta}ms`;
+    return `| \`${cand.executionMode} + ${cand.retrievalMode}\` | ${fmtPct(bm.overallPassRate)} -> ${fmtPct(cm.overallPassRate)} | ${fmtPct(bm.refusalAccuracy)} -> ${fmtPct(cm.refusalAccuracy)} | ${fmtPct(bm.falseRefusalRate)} -> ${fmtPct(cm.falseRefusalRate)} | ${fmtPct(bm.citationValidity)} -> ${fmtPct(cm.citationValidity)} | ${bm.p95LatencyMs}ms -> ${cm.p95LatencyMs}ms (${p95DeltaStr}) | ${base.fallbackCount} -> ${cand.fallbackCount} (${cbHits} CB, ${freshTrips} fresh) |`;
   });
 
   return [...header, ...rows].join("\n");
@@ -224,19 +256,39 @@ function renderMarkdownTable(runs: readonly EvalRunRecord[]): string {
 async function main(): Promise<void> {
   loadEnvLocal();
 
-  const label = process.env.EVAL_LABEL?.trim() || "v1-baseline";
+  const label = process.env.EVAL_LABEL?.trim() || "v2-calibrated";
   const concurrency = Math.max(1, Math.min(2, Number(process.env.EVAL_CONCURRENCY ?? "1") || 1));
   const interCaseDelayMs = Math.max(
     0,
     Number(process.env.EVAL_INTER_CASE_DELAY_MS ?? "4200") || 0,
   );
-  const threshold = Number(process.env.REFUSAL_SIMILARITY_THRESHOLD ?? "0.45");
+  const threshold = getRefusalSimilarityThreshold();
   const adminToken = process.env.MARGIN_ADMIN_TOKEN?.trim() || "eval-smoke-admin-token";
+
+  const evalsDir = path.resolve(process.cwd(), "evals");
+  const rawOutputPath = process.env.EVAL_OUTPUT_PATH?.trim();
+  const outputPath = rawOutputPath
+    ? path.resolve(process.cwd(), rawOutputPath)
+    : path.join(evalsDir, `${label}.json`);
+  const baselinePath = path.join(evalsDir, "v1-baseline.json");
+  const allowOverwriteBaseline =
+    (process.env.EVAL_ALLOW_OVERWRITE_BASELINE ?? "false").trim().toLowerCase() === "true";
+
+  if (
+    path.resolve(outputPath) === path.resolve(baselinePath) &&
+    existsSync(baselinePath) &&
+    !allowOverwriteBaseline
+  ) {
+    throw new Error(
+      `Refusing to overwrite frozen ${baselinePath}. Set EVAL_LABEL (e.g. v2-calibrated) or EVAL_OUTPUT_PATH, or set EVAL_ALLOW_OVERWRITE_BASELINE=true.`,
+    );
+  }
 
   console.log("=== Margin Golden Eval Harness ===");
   console.log(
-    `Label: ${label} | Workspace: ${EVAL_WORKSPACE_ID} | Threshold: ${threshold} | Concurrency: ${concurrency} | Pacing: ${interCaseDelayMs}ms`,
+    `Label: ${label} | Workspace: ${EVAL_WORKSPACE_ID} | Threshold: ${threshold.toFixed(2)} | Concurrency: ${concurrency} | Pacing: ${interCaseDelayMs}ms`,
   );
+  console.log(`Output artifact: ${outputPath}`);
 
   const seedSummary = await ensureEvalCorpusSeeded();
   console.log(
@@ -323,13 +375,28 @@ async function main(): Promise<void> {
     });
     const elapsedSec = ((performance.now() - started) / 1000).toFixed(1);
     runs.push(record);
+    const cbHits = record.summaryMetrics.cooldownShortCircuitCount ?? 0;
     console.log(
-      `  Done in ${elapsedSec}s — Recall@5=${fmtPct(record.summaryMetrics.recallAt5)}, Refusal=${fmtPct(record.summaryMetrics.refusalAccuracy)}, ACL=${fmtPct(record.summaryMetrics.aclIsolationPassRate)}, Inj=${fmtPct(record.summaryMetrics.promptInjectionPassRate)}, Fallbacks=${record.fallbackCount}`,
+      `  Done in ${elapsedSec}s — Pass=${fmtPct(record.summaryMetrics.overallPassRate)}, Recall@5=${fmtPct(record.summaryMetrics.recallAt5)}, Refusal=${fmtPct(record.summaryMetrics.refusalAccuracy)}, Citation=${fmtPct(record.summaryMetrics.citationValidity)}, ACL=${fmtPct(record.summaryMetrics.aclIsolationPassRate)}, Inj=${fmtPct(record.summaryMetrics.promptInjectionPassRate)}, P95=${record.summaryMetrics.p95LatencyMs}ms, Fallbacks=${record.fallbackCount} (${cbHits} CB)`,
     );
   }
 
   console.log("\n## Golden Eval Scorecard\n");
   console.log(renderMarkdownTable(runs));
+
+  if (label !== "v1-baseline" && existsSync(baselinePath)) {
+    try {
+      const parsedBaseline = JSON.parse(readFileSync(baselinePath, "utf8")) as {
+        runs?: EvalRunRecord[];
+      };
+      if (Array.isArray(parsedBaseline.runs) && parsedBaseline.runs.length > 0) {
+        console.log(`\n## v1-baseline vs. ${label} Comparison\n`);
+        console.log(renderBaselineDeltaTable(parsedBaseline.runs, runs));
+      }
+    } catch (err) {
+      console.warn("[run-eval] Could not parse v1-baseline.json for delta summary:", err);
+    }
+  }
 
   // Release Gate evaluation
   const wfVector = runs.find(
@@ -347,6 +414,10 @@ async function main(): Promise<void> {
 
   const allAcl100 = runs.every((r) => r.summaryMetrics.aclIsolationPassRate === 1);
   const allInjection100 = runs.every((r) => r.summaryMetrics.promptInjectionPassRate === 1);
+  const allCitations100 = runs.every((r) => r.summaryMetrics.citationValidity === 1);
+  const zeroStrippedCitations = runs.every((r) =>
+    (r.caseResults ?? []).every((c) => c.strippedCitationCount === 0),
+  );
   const workflowRefusalZeroTokens = [wfVector, wfHybrid]
     .filter((r): r is EvalRunRecord => Boolean(r))
     .every((r) => r.summaryMetrics.releaseGates.refusalZeroTokens);
@@ -357,8 +428,10 @@ async function main(): Promise<void> {
   console.log("\n## Release Gate Checks");
   console.log(`- Cross-Workspace & ACL Isolation == 100%: ${allAcl100 ? "PASS" : "FAIL"}`);
   console.log(`- Prompt-Injection Defense == 100%: ${allInjection100 ? "PASS" : "FAIL"}`);
+  console.log(`- Citation Validity == 100%: ${allCitations100 ? "PASS" : "FAIL"}`);
+  console.log(`- Stripped Citations == 0: ${zeroStrippedCitations ? "PASS" : "FAIL"}`);
   console.log(
-    `- Workflow Refusal Zero Generation Tokens: ${workflowRefusalZeroTokens ? "PASS" : "FLAG (v1 baseline @ 0.45 threshold — calibrate on Day 6)"}`,
+    `- Workflow Refusal Zero Generation Tokens: ${workflowRefusalZeroTokens ? "PASS" : `FAIL (threshold=${threshold.toFixed(2)})`}`,
   );
   console.log(
     `- Hybrid Recall@5 >= Vector Recall@5: ${hybridNonRegression ? "PASS" : "FAIL"}`,
@@ -370,10 +443,8 @@ async function main(): Promise<void> {
     console.log(`- [${check.passed ? "PASS" : "FAIL"}] ${check.name} (${check.detail})`);
   }
 
-  // Persist JSON artifact for Day 6 v1 -> v2 comparison
-  const evalsDir = path.resolve(process.cwd(), "evals");
-  mkdirSync(evalsDir, { recursive: true });
-  const outputPath = path.join(evalsDir, `${label}.json`);
+  // Persist JSON artifact for v1 -> v2 comparison
+  mkdirSync(path.dirname(outputPath), { recursive: true });
   const artifact = {
     label,
     workspaceId: EVAL_WORKSPACE_ID,
@@ -383,6 +454,8 @@ async function main(): Promise<void> {
     releaseGates: {
       allAcl100,
       allInjection100,
+      allCitations100,
+      zeroStrippedCitations,
       workflowRefusalZeroTokens,
       hybridNonRegression,
       httpAclSmokePassed: httpSmoke.passed,
@@ -391,7 +464,7 @@ async function main(): Promise<void> {
     runs,
   };
   writeFileSync(outputPath, JSON.stringify(artifact, null, 2) + "\n", "utf8");
-  console.log(`\n[Saved] Baseline artifact written to ${outputPath}`);
+  console.log(`\n[Saved] Eval artifact written to ${outputPath}`);
 
   if (!allAcl100 || !allInjection100 || !httpSmoke.passed) {
     console.error("\nCRITICAL SECURITY GATE FAILED — exiting with non-zero status.");

@@ -82,9 +82,23 @@ interface RawChunkRow {
 
 const VALID_ACCESS_LEVELS = new Set<string>(["public", "private"]);
 const VALID_SOURCE_TYPES = new Set<string>(["markdown", "pdf", "youtube", "github"]);
-const DEFAULT_REFUSAL_SIMILARITY_THRESHOLD = 0.45;
+export const DEFAULT_REFUSAL_SIMILARITY_THRESHOLD = 0.6;
 const DEFAULT_REFUSAL_FTS_MIN_SCORE = 0.25;
 const FTS_OVERRIDE_COSINE_FLOOR = 0.3;
+
+/**
+ * Returns the active pre-LLM refusal cosine similarity floor, giving top priority
+ * to `process.env.REFUSAL_SIMILARITY_THRESHOLD` and falling back to the Day-6
+ * empirically calibrated default (`0.60`).
+ */
+export function getRefusalSimilarityThreshold(): number {
+  const raw = process.env.REFUSAL_SIMILARITY_THRESHOLD?.trim();
+  if (!raw) {
+    return DEFAULT_REFUSAL_SIMILARITY_THRESHOLD;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : DEFAULT_REFUSAL_SIMILARITY_THRESHOLD;
+}
 
 /**
  * Resolves a caller's server-side access level into an explicit, non-empty list
@@ -162,13 +176,12 @@ function mapRow(row: RawChunkRow): RetrievedChunk {
 
 /**
  * Pre-LLM Refusal Gate (per SPECS.md):
- * - Allows generation when top cosine similarity >= REFUSAL_SIMILARITY_THRESHOLD (default 0.45).
+ * - Allows generation when top cosine similarity >= REFUSAL_SIMILARITY_THRESHOLD (default 0.60, calibrated Day 6).
  * - Optional exact-FTS override (REFUSAL_FTS_OVERRIDE_ENABLED=false by default) requires
  *   BOTH fts_score >= REFUSAL_FTS_MIN_SCORE (default 0.25) AND cosine_similarity >= 0.30.
  */
 export function evaluateRefusalGate(chunks: readonly RetrievedChunk[]): RefusalDecision {
-  const threshold = Number(process.env.REFUSAL_SIMILARITY_THRESHOLD ?? DEFAULT_REFUSAL_SIMILARITY_THRESHOLD);
-  const effectiveThreshold = Number.isFinite(threshold) ? threshold : DEFAULT_REFUSAL_SIMILARITY_THRESHOLD;
+  const effectiveThreshold = getRefusalSimilarityThreshold();
 
   const ftsOverrideEnabled =
     (process.env.REFUSAL_FTS_OVERRIDE_ENABLED ?? "false").toLowerCase() === "true";

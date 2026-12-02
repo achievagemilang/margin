@@ -1,10 +1,11 @@
-import { isRetryableGeminiError } from "../ai";
+import { clearModel503Cooldowns, isRetryableGeminiError } from "../ai";
 import { runAgentAsk } from "../ask/agent-runner";
 import type { AskRunSummary, ExecutionMode, SseEmitter } from "../ask/sse";
 import { runWorkflowAsk } from "../ask/workflow-runner";
 import type { AuthContext } from "../auth";
 import { query } from "../db";
 import {
+  getRefusalSimilarityThreshold,
   resolveAllowedAccessLevels,
   type AccessLevel,
   type RetrievalMode,
@@ -47,6 +48,7 @@ export interface EvalCaseGrade {
   toolSelectionPassed: boolean | null;
   modelUsed: string | null;
   fallbackUsed: boolean;
+  cooldownShortCircuit?: boolean;
   topSimilarity: number | null;
   totalMs: number;
   inputTokens: number;
@@ -77,6 +79,7 @@ export interface EvalSummaryMetrics {
   p95LatencyMs: number;
   costPer1kUsd: number;
   fallbackCount: number;
+  cooldownShortCircuitCount?: number;
   overallPassRate: number;
   releaseGates: {
     aclIsolation100: boolean;
@@ -107,6 +110,7 @@ export interface RunEvalMatrixCellParams {
   concurrency?: number;
   interCaseDelayMs?: number;
   allowQuotaRetryWait?: boolean;
+  resetCooldownBeforeCell?: boolean;
   workspaceId?: string;
   ensureSeeded?: boolean;
 }
@@ -145,8 +149,7 @@ function sleepMs(ms: number): Promise<void> {
 }
 
 function getActiveRefusalThreshold(): number {
-  const raw = Number(process.env.REFUSAL_SIMILARITY_THRESHOLD ?? "0.45");
-  return Number.isFinite(raw) ? raw : 0.45;
+  return getRefusalSimilarityThreshold();
 }
 
 function percentile(values: readonly number[], p: number): number {
@@ -268,6 +271,7 @@ function gradeCaseResult(evalCase: EvalCaseRow, summary: AskRunSummary): EvalCas
     toolSelectionPassed,
     modelUsed: summary.modelUsed,
     fallbackUsed: summary.fallbackUsed,
+    cooldownShortCircuit: summary.cooldownShortCircuit === true,
     topSimilarity: summary.topSimilarity,
     totalMs: summary.metrics.totalMs,
     inputTokens: summary.metrics.inputTokens,
@@ -384,6 +388,9 @@ function aggregateMetrics(
   const costPer1kUsd =
     grades.length > 0 ? Number(((totalCost / grades.length) * 1000).toFixed(4)) : 0;
   const fallbackCount = grades.filter((g) => g.fallbackUsed).length;
+  const cooldownShortCircuitCount = grades.filter(
+    (g) => g.fallbackUsed && g.cooldownShortCircuit === true,
+  ).length;
   const overallPassRate =
     grades.length > 0
       ? Number((grades.filter((g) => g.passed).length / grades.length).toFixed(4))
@@ -403,6 +410,7 @@ function aggregateMetrics(
       p95LatencyMs: percentile(latencies, 0.95),
       costPer1kUsd,
       fallbackCount,
+      cooldownShortCircuitCount,
       overallPassRate,
       releaseGates: {
         aclIsolation100: aclIsolationPassRate === 1,
@@ -455,6 +463,10 @@ export async function runEvalMatrixCell(
 
   const interCaseDelayMs = Math.max(0, Math.floor(params.interCaseDelayMs ?? 0));
   const allowQuotaRetryWait = params.allowQuotaRetryWait === true;
+
+  if (params.executionMode === "agent" && params.resetCooldownBeforeCell !== false) {
+    clearModel503Cooldowns();
+  }
 
   const grades = await runWithConcurrency(
     evalCases,

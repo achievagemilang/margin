@@ -215,6 +215,7 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<AskRunS
       retrievalMode,
       modelUsed: null,
       fallbackUsed: false,
+      cooldownShortCircuit: false,
       refused: true,
       cacheHit: embedResult.cacheHit,
       stepCount: 0,
@@ -228,6 +229,7 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<AskRunS
       retrievalMode,
       modelUsed: null,
       fallbackUsed: false,
+      cooldownShortCircuit: false,
       refused: true,
       cacheHit: embedResult.cacheHit,
       stepCount: 0,
@@ -252,6 +254,7 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<AskRunS
     evidenceBlock,
     "",
     `User question: ${queryText}`,
+    "Requirement: If supported by the <retrieved_evidence> above, end every factual sentence (even a single-sentence lookup) with an exact inline [<chunk_id>] citation.",
   ].join("\n");
 
   let parser = createCitationStreamParser(chunks);
@@ -362,6 +365,7 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<AskRunS
     retrievalMode,
     modelUsed: model,
     fallbackUsed: false,
+    cooldownShortCircuit: false,
     refused: false,
     cacheHit: embedResult.cacheHit,
     stepCount: 0,
@@ -375,6 +379,7 @@ export async function runWorkflowAsk(params: WorkflowRunParams): Promise<AskRunS
     retrievalMode,
     modelUsed: model,
     fallbackUsed: false,
+    cooldownShortCircuit: false,
     refused: false,
     cacheHit: embedResult.cacheHit,
     stepCount: 0,

@@ -17,8 +17,8 @@ import {
   getGenAIClient,
   getModelCooldownRemainingMs,
   isAgentFallbackEnabled,
+  isCircuitBreakerGeminiError,
   isRetryableGeminiError,
-  isServiceUnavailableGeminiError,
   sanitizeContentsForModelSwitch,
   tripModel503Cooldown,
   withGeminiRetry,
@@ -386,6 +386,8 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
   let activeModel = primaryAgentModel;
   let fallbackUsed = false;
   let fallbackReason: string | undefined;
+  let freshFallbackTrip = false;
+  let cooldownShortCircuit = false;
   let fallbackStepEmitted = false;
 
   let hasPrivateChunkInRun = false;
@@ -477,10 +479,13 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
     const cooldownRemainingMs = getModelCooldownRemainingMs(activeModel);
     if (cooldownRemainingMs > 0) {
       const remainingSec = Math.max(1, Math.ceil(cooldownRemainingMs / 1_000));
-      const cooldownReason = `503 circuit-breaker cooldown active for ${primaryAgentModel} (${remainingSec}s remaining)`;
+      const cooldownReason = `Circuit-breaker cooldown active for ${primaryAgentModel} (${remainingSec}s remaining)`;
       console.warn(
         `[runAgentAsk] ${cooldownReason}; routing directly to ${fallbackAgentModel} for trace ${traceId}.`,
       );
+      if (!freshFallbackTrip) {
+        cooldownShortCircuit = true;
+      }
       switchToFallbackModel(cooldownReason);
 
       const result = await withGeminiRetry(
@@ -501,7 +506,9 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
         throw primaryError;
       }
 
-      if (isServiceUnavailableGeminiError(primaryError)) {
+      freshFallbackTrip = true;
+      cooldownShortCircuit = false;
+      if (isCircuitBreakerGeminiError(primaryError)) {
         tripModel503Cooldown(primaryAgentModel);
       }
 
@@ -968,6 +975,7 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
         modelUsed: activeModel,
         fallbackUsed,
         ...(fallbackReason ? { fallbackReason } : {}),
+        cooldownShortCircuit,
         refused: true,
         cacheHit: anyCacheHit,
         stepCount,
@@ -982,6 +990,7 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
         modelUsed: activeModel,
         fallbackUsed,
         ...(fallbackReason ? { fallbackReason } : {}),
+        cooldownShortCircuit,
         refused: true,
         cacheHit: anyCacheHit,
         stepCount,
@@ -1123,6 +1132,7 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
       modelUsed: activeModel,
       fallbackUsed,
       ...(fallbackReason ? { fallbackReason } : {}),
+      cooldownShortCircuit,
       refused: false,
       cacheHit: anyCacheHit,
       stepCount,
@@ -1137,6 +1147,7 @@ export async function runAgentAsk(params: AgentRunParams): Promise<AskRunSummary
       modelUsed: activeModel,
       fallbackUsed,
       ...(fallbackReason ? { fallbackReason } : {}),
+      cooldownShortCircuit,
       refused: false,
       cacheHit: anyCacheHit,
       stepCount,

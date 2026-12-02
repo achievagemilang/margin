@@ -60,7 +60,7 @@ Margin is a cited, permission-isolated knowledge workspace built for Forward Dep
 
 ### 4.1 Pre-LLM Refusal Policy
 - Every `hybridSearch` query computes true `1 - (c.embedding <=> $1::vector) AS cosine_similarity` in the outer query for every fused row (at most 40 candidates before final `LIMIT`).
-- **Primary Gate:** Allow generation only if `top_similarity >= REFUSAL_SIMILARITY_THRESHOLD` (env configurable, default `0.45` prior to Day-6 eval calibration).
+- **Primary Gate:** Allow generation only if `top_similarity >= REFUSAL_SIMILARITY_THRESHOLD` (env configurable, calibrated to `0.60` on Day 6 from v1 baseline `0.45`).
 - **Optional Exact-FTS Override:** Disabled by default (`REFUSAL_FTS_OVERRIDE_ENABLED=false`). When explicitly enabled, an FTS match may override the primary cosine gate **only if both** conditions hold:
   1. `fts_score >= REFUSAL_FTS_MIN_SCORE` (default `0.25`), **and**
   2. `cosine_similarity >= 0.30` (cosine sanity floor preventing stray single-word keyword hits from bypassing refusal).
@@ -106,5 +106,5 @@ Track these operational invariants across Days 4–6 before shipping:
 
 | Callout | Target Timing | Status & Action Plan |
 | :--- | :--- | :--- |
-| **1. `REFUSAL_SIMILARITY_THRESHOLD` (`0.45` default) calibration** | **Day 6** (after v1 eval + pilot) | Keep code default at `0.45` prior to Day 6 golden evals. Day 3 empirical probe on 768-dim `gemini-embedding-2` observed ~`0.82` cosine for in-scope queries vs. `0.475–0.541` for unrelated English queries (`scripts/test-ask.ts` uses `0.60` locally for synthetic refusal testing). Do **not** prematurely bump the app default based on a single synthetic query — measure paraphrased in-scope false-refusal rate vs. out-of-scope pass rate in v1 eval first to preserve a clean v1 → v2 hill-climb proof. |
+| **1. `REFUSAL_SIMILARITY_THRESHOLD` calibration (`0.45` -> `0.60`)** | **Completed Day 6** (after v1 eval + prod pilot) | Calibrated default from `0.45` to **`0.60`** (`DEFAULT_REFUSAL_SIMILARITY_THRESHOLD` in `src/lib/retrieval.ts`) based on empirical `v1-baseline.json` + live Neon pilot `query_traces` separation: out-of-scope ceiling `0.5627` (agent reformulation; prod pilot `"Who is Achieva?"` `0.5454`) vs. in-scope floor `0.7252` (agent; prod pilot `"Can we use AI for data engs?"` `0.7455`). Gives `+0.037` margin above out-of-scope and `0.125` headroom below in-scope for `100%` Refusal Accuracy and `0%` False Refusal. |
 | **2. `gemini-3.8-flash` upstream `503 UNAVAILABLE` high-demand spikes** | **Hardened in Day 3** (monitor in Day 6 evals) | Agent Mode retries transient `429`/`503`/timeout failures with bounded jittered backoff (`withGeminiRetry`), then performs a sticky per-run graceful fallback to `GEMINI_AGENT_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`, toggleable via `GEMINI_AGENT_FALLBACK_ENABLED=true`). Cross-model `thought` / `thoughtSignature` parts are stripped on handoff, `cost_usd` is summed per actual model used, and SSE `done` emits `modelUsed` + `fallbackUsed`. In Day 6 `scripts/run-eval.ts`, report the `fallbackUsed` count so eval matrices distinguish native `gemini-3.8-flash` runs from fallback-assisted runs. |

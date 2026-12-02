@@ -42,8 +42,7 @@ export function getAgent503CooldownMs(): number {
 }
 
 /**
- * Returns true specifically for persistent HTTP 503 / UNAVAILABLE upstream errors
- * that should trip the short in-memory circuit-breaker cooldown.
+ * Returns true specifically for persistent HTTP 503 / UNAVAILABLE upstream errors.
  */
 export function isServiceUnavailableGeminiError(error: unknown): boolean {
   if (!error || typeof error !== "object") {
@@ -60,6 +59,31 @@ export function isServiceUnavailableGeminiError(error: unknown): boolean {
         ? (error as { message: string }).message
         : "";
   return message.includes("UNAVAILABLE") || message.includes('"code":503');
+}
+
+/**
+ * Returns true for upstream capacity/quota errors (HTTP 503 UNAVAILABLE or
+ * HTTP 429 RESOURCE_EXHAUSTED) that should trip the 60s in-memory circuit-breaker
+ * cooldown so subsequent Agent Mode requests bypass wasted primary retries.
+ */
+export function isCircuitBreakerGeminiError(error: unknown): boolean {
+  if (isServiceUnavailableGeminiError(error)) {
+    return true;
+  }
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const status = (error as { status?: unknown }).status;
+  if (status === 429) {
+    return true;
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof (error as { message?: unknown }).message === "string"
+        ? (error as { message: string }).message
+        : "";
+  return message.includes("RESOURCE_EXHAUSTED") || message.includes('"code":429');
 }
 
 export function getModelCooldownRemainingMs(model: string, nowMs: number = Date.now()): number {
@@ -92,8 +116,12 @@ export function tripModel503Cooldown(
   return durationMs;
 }
 
-export function resetModelCooldownsForTesting(): void {
+export function clearModel503Cooldowns(): void {
   getModelCooldownMap().clear();
+}
+
+export function resetModelCooldownsForTesting(): void {
+  clearModel503Cooldowns();
 }
 
 export type AgentThinkingLevel = "LOW" | "MEDIUM" | "HIGH";

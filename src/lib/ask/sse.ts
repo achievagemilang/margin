@@ -58,6 +58,7 @@ export interface AskDoneEvent {
   modelUsed: string | null;
   fallbackUsed: boolean;
   fallbackReason?: string;
+  cooldownShortCircuit?: boolean;
   refused: boolean;
   cacheHit: boolean;
   stepCount: number;
@@ -95,6 +96,7 @@ export interface AskRunSummary {
   modelUsed: string | null;
   fallbackUsed: boolean;
   fallbackReason?: string;
+  cooldownShortCircuit?: boolean;
   refused: boolean;
   cacheHit: boolean;
   stepCount: number;

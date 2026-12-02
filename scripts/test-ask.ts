@@ -24,6 +24,7 @@ import { createCitationStreamParser, validateCitations } from "../src/lib/citati
 import { closePool, query } from "../src/lib/db";
 import { calculateCostUsd } from "../src/lib/pricing";
 import {
+  DEFAULT_REFUSAL_SIMILARITY_THRESHOLD,
   getAdjacentChunks,
   resolveAllowedAccessLevels,
   toPgVectorLiteral,
@@ -551,8 +552,8 @@ The confidential internal vault drill code is ${PRIVATE_CANARY} and is strictly 
         env: {
           ...process.env,
           MARGIN_ADMIN_TOKEN: adminToken,
-          // Calibrated stricter floor for gemini-embedding-2 (768-dim unrelated baseline ~0.47-0.51 vs in-scope ~0.80+)
-          REFUSAL_SIMILARITY_THRESHOLD: "0.60",
+          // Calibrated refusal floor from single source of truth in src/lib/retrieval.ts
+          REFUSAL_SIMILARITY_THRESHOLD: DEFAULT_REFUSAL_SIMILARITY_THRESHOLD.toFixed(2),
         },
         stdio: ["ignore", "pipe", "pipe"],
       });

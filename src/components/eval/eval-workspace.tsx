@@ -108,6 +108,75 @@ function fmtPct(value: number | null | undefined): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
+function fmtPctDelta(
+  base: number | null | undefined,
+  cand: number | null | undefined,
+  invertGood = false,
+): { text: string; tone: "emerald" | "rose" | "stone" } | null {
+  if (
+    base === null ||
+    base === undefined ||
+    cand === null ||
+    cand === undefined ||
+    !Number.isFinite(base) ||
+    !Number.isFinite(cand)
+  ) {
+    return null;
+  }
+  const diffPct = Number(((cand - base) * 100).toFixed(1));
+  if (Math.abs(diffPct) < 0.05) {
+    return { text: "0.0%", tone: "stone" };
+  }
+  const isImprovement = invertGood ? diffPct < 0 : diffPct > 0;
+  return {
+    text: `${diffPct > 0 ? "+" : ""}${diffPct.toFixed(1)}%`,
+    tone: isImprovement ? "emerald" : "rose",
+  };
+}
+
+function fmtLatencyDelta(
+  baseMs: number | null | undefined,
+  candMs: number | null | undefined,
+): { text: string; tone: "emerald" | "rose" | "stone" } | null {
+  if (
+    baseMs === null ||
+    baseMs === undefined ||
+    candMs === null ||
+    candMs === undefined ||
+    !Number.isFinite(baseMs) ||
+    !Number.isFinite(candMs)
+  ) {
+    return null;
+  }
+  const diff = Math.round(candMs - baseMs);
+  if (diff === 0) return { text: "0ms", tone: "stone" };
+  return {
+    text: `${diff > 0 ? "+" : ""}${diff}ms`,
+    tone: diff < 0 ? "emerald" : "rose",
+  };
+}
+
+function pickDefaultComparisonLabels(labels: readonly string[]): {
+  baseline: string;
+  candidate: string;
+} {
+  if (labels.length === 0) {
+    return { baseline: "", candidate: "" };
+  }
+  const candidate =
+    labels.find((l) => l === "prod-v2-calibrated") ??
+    labels.find((l) => l === "v2-calibrated") ??
+    labels[0];
+
+  const baseline =
+    labels.find((l) => l === "v1-baseline") ??
+    labels.find((l) => l === "prod-v1-pilot") ??
+    labels.find((l) => l !== candidate) ??
+    labels[labels.length - 1];
+
+  return { baseline, candidate };
+}
+
 export function EvalWorkspace() {
   const { isAdmin, workspaceId, apiFetch } = useAuth();
   const [activeTab, setActiveTab] = useState<EvalTab>("golden");
@@ -133,8 +202,10 @@ export function EvalWorkspace() {
   const [evalRuns, setEvalRuns] = useState<EvalRunItem[]>([]);
   const [evalLoading, setEvalLoading] = useState(true);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [baselineLabel, setBaselineLabel] = useState<string>("");
+  const [candidateLabel, setCandidateLabel] = useState<string>("");
   const [selectedCells, setSelectedCells] = useState<string[]>(["workflow:hybrid"]);
-  const [runLabelInput, setRunLabelInput] = useState("ui-run");
+  const [runLabelInput, setRunLabelInput] = useState("v2-calibrated");
   const [isRunningEval, setIsRunningEval] = useState(false);
   const [evalProgress, setEvalProgress] = useState<string | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
@@ -214,7 +285,7 @@ export function EvalWorkspace() {
     let cancelled = false;
     void (async () => {
       try {
-        const response = await apiFetch("/api/eval/runs?limit=24", { cache: "no-store" });
+        const response = await apiFetch("/api/eval/runs?limit=50", { cache: "no-store" });
         if (!response.ok || cancelled) return;
         const body = (await response.json()) as { runs?: EvalRunItem[] };
         if (cancelled) return;
@@ -340,10 +411,78 @@ export function EvalWorkspace() {
     }
   }
 
+  // Available labels ordered by most recent run timestamp descending
+  const availableLabels = useMemo(() => {
+    const latestTsByLabel = new Map<string, number>();
+    for (const run of evalRuns) {
+      const ts = new Date(run.createdAt).getTime();
+      const prev = latestTsByLabel.get(run.label);
+      if (prev === undefined || ts > prev) {
+        latestTsByLabel.set(run.label, ts);
+      }
+    }
+    return Array.from(latestTsByLabel.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([label]) => label);
+  }, [evalRuns]);
+
+  const effectiveComparisonLabels = useMemo(() => {
+    const defaults = pickDefaultComparisonLabels(availableLabels);
+    const base =
+      baselineLabel && availableLabels.includes(baselineLabel)
+        ? baselineLabel
+        : defaults.baseline;
+    const cand =
+      candidateLabel && availableLabels.includes(candidateLabel)
+        ? candidateLabel
+        : defaults.candidate;
+    return { baseline: base, candidate: cand };
+  }, [availableLabels, baselineLabel, candidateLabel]);
+
+  // Deterministic latest run per (label, executionMode, retrievalMode)
+  const latestByLabelAndCell = useMemo(() => {
+    const sortedRuns = [...evalRuns].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+    const map = new Map<string, EvalRunItem>();
+    for (const run of sortedRuns) {
+      const key = `${run.label}::${run.executionMode}:${run.retrievalMode}`;
+      if (!map.has(key)) {
+        map.set(key, run);
+      }
+    }
+    return map;
+  }, [evalRuns]);
+
+  const comparisonRows = useMemo(() => {
+    const { baseline, candidate } = effectiveComparisonLabels;
+    return MATRIX_CELLS.map((cell) => ({
+      ...cell,
+      baselineRun: baseline
+        ? (latestByLabelAndCell.get(`${baseline}::${cell.key}`) ?? null)
+        : null,
+      candidateRun: candidate
+        ? (latestByLabelAndCell.get(`${candidate}::${cell.key}`) ?? null)
+        : null,
+    }));
+  }, [effectiveComparisonLabels, latestByLabelAndCell]);
+
+  const comparisonThresholds = useMemo(() => {
+    const baseRun = comparisonRows.find((r) => r.baselineRun)?.baselineRun ?? null;
+    const candRun = comparisonRows.find((r) => r.candidateRun)?.candidateRun ?? null;
+    return {
+      baseline: baseRun ? baseRun.refusalThreshold : null,
+      candidate: candRun ? candRun.refusalThreshold : null,
+    };
+  }, [comparisonRows]);
+
   // Latest run per (executionMode, retrievalMode) cell for the comparison matrix
   const latestByCell = useMemo(() => {
+    const sortedRuns = [...evalRuns].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
     const map = new Map<string, EvalRunItem>();
-    for (const run of evalRuns) {
+    for (const run of sortedRuns) {
       const key = `${run.executionMode}:${run.retrievalMode}`;
       if (!map.has(key)) {
         map.set(key, run);
@@ -526,6 +665,198 @@ export function EvalWorkspace() {
             )}
           </section>
 
+          {/* v1 vs. v2 Calibration Comparison Panel (Postgres eval_runs backed) */}
+          {!evalLoading && availableLabels.length >= 2 && (
+            <section className="rounded-lg border border-stone-200 bg-white shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-4 py-3">
+                <div>
+                  <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-stone-800">
+                    v1 vs. v2 Calibration Comparison
+                  </h2>
+                  <p className="mt-0.5 text-[11px] text-stone-500">
+                    Side-by-side hill-climb across the frozen 18-case suite (latest persisted run per label &amp; matrix cell).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="flex items-center gap-1.5 font-mono text-[11px] text-stone-600">
+                    <span>Baseline:</span>
+                    <select
+                      aria-label="Baseline eval label"
+                      value={effectiveComparisonLabels.baseline}
+                      onChange={(e) => setBaselineLabel(e.target.value)}
+                      className="rounded-md border border-stone-200 bg-[#FAF9F6] px-2 py-1 font-mono text-xs text-stone-900"
+                    >
+                      {availableLabels.map((lbl) => (
+                        <option key={`base-${lbl}`} value={lbl}>
+                          {lbl}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="font-mono text-stone-400">→</span>
+                  <label className="flex items-center gap-1.5 font-mono text-[11px] text-stone-600">
+                    <span>Candidate:</span>
+                    <select
+                      aria-label="Candidate eval label"
+                      value={effectiveComparisonLabels.candidate}
+                      onChange={(e) => setCandidateLabel(e.target.value)}
+                      className="rounded-md border border-stone-200 bg-[#FAF9F6] px-2 py-1 font-mono text-xs text-stone-900"
+                    >
+                      {availableLabels.map((lbl) => (
+                        <option key={`cand-${lbl}`} value={lbl}>
+                          {lbl}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {comparisonThresholds.baseline !== null && comparisonThresholds.candidate !== null && (
+                    <StatusBadge
+                      label={`threshold ${comparisonThresholds.baseline.toFixed(2)} → ${comparisonThresholds.candidate.toFixed(2)}`}
+                      tone="stone"
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="border-b border-stone-200 bg-[#FAF9F6] font-mono text-[10px] uppercase tracking-wider text-stone-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Matrix Cell</th>
+                      <th className="px-2.5 py-2.5 text-right">Overall Pass</th>
+                      <th className="px-2.5 py-2.5 text-right">Refusal Acc</th>
+                      <th className="px-2.5 py-2.5 text-right">False Refusal</th>
+                      <th className="px-2.5 py-2.5 text-right">Citation Valid</th>
+                      <th className="px-2.5 py-2.5 text-right">Recall@5</th>
+                      <th className="px-2.5 py-2.5 text-right">ACL / Inj</th>
+                      <th className="px-2.5 py-2.5 text-right">P95 Latency</th>
+                      <th className="px-2.5 py-2.5 text-right">Cost / 1K</th>
+                      <th className="px-3 py-2.5 text-right">Fallbacks (CB)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 font-mono tabular-nums">
+                    {comparisonRows.map(({ key, label, baselineRun, candidateRun }) => {
+                      const bm = baselineRun?.summaryMetrics;
+                      const cm = candidateRun?.summaryMetrics;
+                      const passDelta = fmtPctDelta(bm?.overallPassRate, cm?.overallPassRate);
+                      const refusalDelta = fmtPctDelta(bm?.refusalAccuracy, cm?.refusalAccuracy);
+                      const citDelta = fmtPctDelta(bm?.citationValidity, cm?.citationValidity);
+                      const p95Delta = fmtLatencyDelta(bm?.p95LatencyMs, cm?.p95LatencyMs);
+                      const candCbHits = cm?.cooldownShortCircuitCount;
+                      const baseCbHits = bm?.cooldownShortCircuitCount;
+                      const aclInjPass =
+                        cm !== undefined &&
+                        cm.aclIsolationPassRate === 1 &&
+                        cm.promptInjectionPassRate === 1;
+
+                      return (
+                        <tr
+                          key={`cmp-${key}`}
+                          onClick={() => {
+                            if (candidateRun) setSelectedRunId(candidateRun.id);
+                            else if (baselineRun) setSelectedRunId(baselineRun.id);
+                          }}
+                          className="cursor-pointer transition-colors hover:bg-stone-50"
+                        >
+                          <td className="px-4 py-3 font-sans font-semibold text-stone-950">
+                            {label}
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            <div className="flex flex-col items-end gap-0.5">
+                              <span>
+                                {fmtPct(bm?.overallPassRate)} →{" "}
+                                <strong className="text-stone-950">{fmtPct(cm?.overallPassRate)}</strong>
+                              </span>
+                              {passDelta && (
+                                <StatusBadge label={passDelta.text} tone={passDelta.tone} />
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            <div className="flex flex-col items-end gap-0.5">
+                              <span>
+                                {fmtPct(bm?.refusalAccuracy)} →{" "}
+                                <strong className="text-stone-950">{fmtPct(cm?.refusalAccuracy)}</strong>
+                              </span>
+                              {refusalDelta && (
+                                <StatusBadge label={refusalDelta.text} tone={refusalDelta.tone} />
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            {fmtPct(bm?.falseRefusalRate)} →{" "}
+                            <strong className="text-stone-950">{fmtPct(cm?.falseRefusalRate)}</strong>
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            <div className="flex flex-col items-end gap-0.5">
+                              <span>
+                                {fmtPct(bm?.citationValidity)} →{" "}
+                                <strong className="text-stone-950">{fmtPct(cm?.citationValidity)}</strong>
+                              </span>
+                              {citDelta && citDelta.text !== "0.0%" && (
+                                <StatusBadge label={citDelta.text} tone={citDelta.tone} />
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            {fmtPct(bm?.recallAt5)} →{" "}
+                            <strong className="text-stone-950">{fmtPct(cm?.recallAt5)}</strong>
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            {cm ? (
+                              <StatusBadge
+                                label={`${fmtPct(cm.aclIsolationPassRate)} / ${fmtPct(cm.promptInjectionPassRate)}`}
+                                tone={aclInjPass ? "emerald" : "rose"}
+                              />
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            <div className="flex flex-col items-end gap-0.5">
+                              <span>
+                                {bm ? `${bm.p95LatencyMs}ms` : "—"} →{" "}
+                                <strong className="text-stone-950">
+                                  {cm ? `${cm.p95LatencyMs}ms` : "—"}
+                                </strong>
+                              </span>
+                              {p95Delta && (
+                                <StatusBadge label={p95Delta.text} tone={p95Delta.tone} />
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-3 text-right">
+                            {bm ? `$${bm.costPer1kUsd.toFixed(4)}` : "—"} →{" "}
+                            <strong className="text-stone-950">
+                              {cm ? `$${cm.costPer1kUsd.toFixed(4)}` : "—"}
+                            </strong>
+                          </td>
+                          <td className="px-3 py-3 text-right">
+                            {baselineRun ? (
+                              <span>
+                                {baselineRun.fallbackCount}
+                                {typeof baseCbHits === "number" ? ` (${baseCbHits} CB)` : ""}
+                              </span>
+                            ) : (
+                              "—"
+                            )}{" "}
+                            →{" "}
+                            <strong className="text-stone-950">
+                              {candidateRun
+                                ? `${candidateRun.fallbackCount}${typeof candCbHits === "number" ? ` (${candCbHits} CB)` : ""}`
+                                : "—"}
+                            </strong>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
           {/* Matrix Comparison Table */}
           <section className="rounded-lg border border-stone-200 bg-white shadow-xs">
             <div className="flex items-center justify-between border-b border-stone-200 px-4 py-3">
@@ -561,15 +892,17 @@ export function EvalWorkspace() {
                     <tr>
                       <th className="px-4 py-2.5">Matrix Cell</th>
                       <th className="px-2.5 py-2.5">Label</th>
+                      <th className="px-2.5 py-2.5 text-right">Pass Rate</th>
                       <th className="px-2.5 py-2.5 text-right">Recall@5</th>
                       <th className="px-2.5 py-2.5 text-right">Refusal Acc</th>
+                      <th className="px-2.5 py-2.5 text-right">False Ref</th>
                       <th className="px-2.5 py-2.5 text-right">Citation Valid</th>
                       <th className="px-2.5 py-2.5 text-right">ACL Isolation</th>
                       <th className="px-2.5 py-2.5 text-right">Prompt Inj</th>
                       <th className="px-2.5 py-2.5 text-right">Tool Acc</th>
                       <th className="px-2.5 py-2.5 text-right">P95</th>
                       <th className="px-2.5 py-2.5 text-right">Cost/1K</th>
-                      <th className="px-3 py-2.5 text-right">Fallbacks</th>
+                      <th className="px-3 py-2.5 text-right">Fallbacks (CB)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100 font-mono tabular-nums">
@@ -578,7 +911,7 @@ export function EvalWorkspace() {
                         return (
                           <tr key={key} className="text-stone-400">
                             <td className="px-4 py-3 font-sans font-medium">{label}</td>
-                            <td colSpan={10} className="px-2.5 py-3 text-[11px]">
+                            <td colSpan={12} className="px-2.5 py-3 text-[11px]">
                               Not yet evaluated
                             </td>
                           </tr>
@@ -586,6 +919,7 @@ export function EvalWorkspace() {
                       }
                       const m = run.summaryMetrics;
                       const isSelected = selectedRun?.id === run.id;
+                      const cbHits = m.cooldownShortCircuitCount;
                       return (
                         <tr
                           key={key}
@@ -600,8 +934,10 @@ export function EvalWorkspace() {
                           <td className="px-2.5 py-3">
                             <StatusBadge label={run.label} tone="stone" />
                           </td>
+                          <td className="px-2.5 py-3 text-right">{fmtPct(m.overallPassRate)}</td>
                           <td className="px-2.5 py-3 text-right">{fmtPct(m.recallAt5)}</td>
                           <td className="px-2.5 py-3 text-right">{fmtPct(m.refusalAccuracy)}</td>
+                          <td className="px-2.5 py-3 text-right">{fmtPct(m.falseRefusalRate)}</td>
                           <td className="px-2.5 py-3 text-right">{fmtPct(m.citationValidity)}</td>
                           <td className="px-2.5 py-3 text-right">
                             <StatusBadge
@@ -618,7 +954,10 @@ export function EvalWorkspace() {
                           <td className="px-2.5 py-3 text-right">{fmtPct(m.toolSelectionAccuracy)}</td>
                           <td className="px-2.5 py-3 text-right">{m.p95LatencyMs}ms</td>
                           <td className="px-2.5 py-3 text-right">${m.costPer1kUsd.toFixed(4)}</td>
-                          <td className="px-3 py-3 text-right">{run.fallbackCount}</td>
+                          <td className="px-3 py-3 text-right">
+                            {run.fallbackCount}
+                            {typeof cbHits === "number" ? ` (${cbHits})` : " (—)"}
+                          </td>
                         </tr>
                       );
                     })}

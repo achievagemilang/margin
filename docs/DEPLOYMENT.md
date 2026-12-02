@@ -59,7 +59,7 @@ Import the repository into Vercel and set the following **Production** environme
 | `GEMINI_WORKFLOW_MODEL` | `gemini-3.5-flash-lite` | Optional |
 | `GEMINI_AGENT_FALLBACK_ENABLED` | `true` | Optional |
 | `GEMINI_AGENT_503_COOLDOWN_MS` | `60000` (60s in-memory cooldown on persistent 503s) | Optional |
-| `REFUSAL_SIMILARITY_THRESHOLD` | `0.45` *(keep at `0.45` for Day 5 pilot so Day 6 captures an honest v1 -> v2 calibration jump)* | Yes |
+| `REFUSAL_SIMILARITY_THRESHOLD` | `0.60` *(Day 6 calibrated floor from v1 `0.45`: `+0.037` above max out-of-scope `0.5627`, `0.125` below min in-scope `0.7252`)* | Yes |
 | `APP_BASE_URL` | `https://<your-app>.vercel.app` (public production domain, **no** trailing slash) | Yes |
 | `UPSTASH_WORKFLOW_URL` | `https://<your-app>.vercel.app` (matches `APP_BASE_URL`) | Yes |
 | `QSTASH_TOKEN` | From Upstash QStash console | Yes |
@@ -127,7 +127,7 @@ Because `npm run seed:demo` already seeded the `'eval'` workspace fixtures and 1
 curl -X POST "https://<your-app>.vercel.app/api/eval/run" \
   -H "Authorization: Bearer <your-admin-token>" \
   -H "Content-Type: application/json" \
-  -d '{"executionMode":"workflow","retrievalMode":"hybrid","label":"prod-v1-pilot"}'
+  -d '{"executionMode":"workflow","retrievalMode":"hybrid","label":"prod-v2-calibrated"}'
 ```
 
-*(Alternatively, visit `https://<your-app>.vercel.app/eval`, toggle Admin Mode with your `MARGIN_ADMIN_TOKEN`, and click **Run Eval**.)*
+*(Alternatively, visit `https://<your-app>.vercel.app/eval`, toggle Admin Mode with your `MARGIN_ADMIN_TOKEN`, and click **Run Eval** to capture `prod-v2-calibrated` alongside `v1-baseline` / `prod-v1-pilot`.)*
