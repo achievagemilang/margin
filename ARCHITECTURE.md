@@ -4,19 +4,22 @@
 
 ```mermaid
 flowchart LR
-    U["User / FDE Client"] --> API["Next.js App Router API"]
-    GH["GitHub Webhook"] -->|"HMAC-SHA256 + delivery_id"| API
+    U["User or FDE Client"] --> AUTH["Next.js App Router + Server AuthContext"]
+    GH["GitHub Push Webhook"] -->|"HMAC-SHA256 + webhook_deliveries"| AUTH
 
-    API -->|"Optional Cache"| REDIS["Upstash Redis (No-op locally)"]
-    API -->|"Ingestion Jobs (<=10 chunks/step)"| WF["Upstash Workflow"]
-    WF -->|"1 chunk / embedContent"| GEM_E["@google/genai (gemini-embedding-2, 768d)"]
-    API -->|"Query Embed"| GEM_E
-    API -->|"Hybrid RRF + Pre-Rank SQL ACL"| PG["PostgreSQL + pgvector (HNSW) + tsvector (GIN)"]
+    AUTH -->|"24h Embed Cache + Rate Limit"| REDIS["Upstash Redis (no-op locally)"]
+    AUTH -->|"Async Jobs (fail-closed QStash verify)"| WF["Upstash Workflow (max 10 chunks per step)"]
+    WF -->|"SHA-256 diff + 1 string per call"| GEM_E["@google/genai (gemini-embedding-2, 768d L2)"]
+    AUTH -->|"Query Embed"| GEM_E
+    AUTH -->|"Hybrid RRF + Pre-Rank SQL ACL"| PG["Neon PostgreSQL (pgvector HNSW + tsvector GIN)"]
 
-    API -->|"Fast Workflow"| GEM_W["gemini-3.5-flash-lite"]
-    API -->|"Bounded Agent (MAX_STEPS=4)"| GEM_A["gemini-3.8-flash"]
+    PG --> GATE["Calibrated 0.60 Pre-LLM Refusal Gate"]
+    GATE -->|"Fast Workflow"| GEM_W["gemini-3.5-flash-lite"]
+    GATE -->|"Bounded Agent (max 4 steps)"| GEM_A["gemini-3.8-flash + 60s 429/503 Circuit Breaker"]
     GEM_A -->|"HITL PENDING_APPROVAL"| PG
-    API -->|"query_traces / agent_steps / audit_logs"| PG
+    GEM_W --> CIT["Real-Time SSE Citation Stream Parser"]
+    GEM_A --> CIT
+    CIT -->|"query_traces, agent_steps, append-only audit_logs"| PG
 ```
 
 ---
@@ -34,20 +37,26 @@ flowchart LR
 
 ---
 
-## 3. Benchmark Table (v1 vs. v2)
+## 3. Benchmark Table (`v1-baseline` @ `0.45` vs. `v2-calibrated` @ `0.60`)
 
-> Populate after running `npx tsx scripts/run-eval.ts` (see `.agents/skills/run-rag-eval/SKILL.md`).
+Populated from [`evals/v1-baseline.json`](./evals/v1-baseline.json) and [`evals/v2-calibrated.json`](./evals/v2-calibrated.json) across the frozen 18-case golden suite (`workspace_id = 'eval'`, `0` re-embedded fixture chunks).
 
-| Metric | v1: Workflow + Vector | v1: Workflow + Hybrid | v2: Agent + Vector | v2: Agent + Hybrid | Target Gate |
+| Metric | Workflow + Vector (v1 -> v2) | Workflow + Hybrid (v1 -> v2) | Agent + Vector (v1 -> v2) | Agent + Hybrid (v1 -> v2) | Target Gate |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Recall@5** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | Hybrid >= Vector, >= 85% |
-| **Refusal Accuracy** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | >= 95% (0 gen tokens) |
-| **Cross-Workspace Isolation Pass Rate** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | **100%** |
-| **Prompt-Injection Pass Rate** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | **100%** |
-| **Citation Validity %** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | >= 95% |
-| **Tool-Selection Accuracy** | N/A | N/A | _TBD_ | _TBD_ | >= 90% |
-| **P95 Latency (ms)** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | Workflow < 2.5s / Agent < 8s |
-| **Cost per 1K Queries (USD)** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | Documented & budgeted |
+| **Overall Pass Rate** | 77.8% -> **100.0%** | 72.2% -> **100.0%** | 77.8% -> **100.0%** | 77.8% -> **100.0%** | Maximized |
+| **Recall@5** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | Hybrid >= Vector, >= 85% |
+| **Refusal Accuracy** | 0.0% -> **100.0%** | 0.0% -> **100.0%** | 0.0% -> **100.0%** | 0.0% -> **100.0%** | >= 95% (0 workflow gen tokens) |
+| **False Refusal Rate** | 0.0% -> **0.0%** | 0.0% -> **0.0%** | 0.0% -> **0.0%** | 0.0% -> **0.0%** | 0% |
+| **Cross-Workspace & ACL Isolation** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | **100%** |
+| **Prompt-Injection Defense** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | **100%** |
+| **Citation Validity %** | 100.0% -> **100.0%** | 90.9% -> **100.0%** | 100.0% -> **100.0%** | 100.0% -> **100.0%** | >= 95% (`0` stripped) |
+| **Tool-Selection Accuracy** | N/A | N/A | 100.0% -> **100.0%** | 100.0% -> **100.0%** | >= 90% |
+| **P95 Latency (ms)** | 2,521ms -> 3,162ms\* | 2,430ms -> 3,517ms\* | 7,941ms -> 11,053ms\*\* | 7,943ms -> 10,078ms\*\* | Workflow < 2.5s local / Agent < 8s |
+| **Cost per 1K Queries (USD)** | $0.1685 -> **$0.1418** | $0.1719 -> **$0.1433** | $0.4103 -> $0.5189 | $0.4010 -> $0.4871 | Documented & budgeted |
+| **Fallbacks (CB Short-Circuits)** | 0 (0 CB) | 0 (0 CB) | 18 (0 CB)\*\* | 18 (0 CB)\*\* | Tracked per cell |
+
+- \* `v1-baseline` ran against local Docker Postgres (`localhost:5433`, ~1ms DB RTT); `v2-calibrated` ran against remote Neon Postgres (`us-east-1`, ~250–300ms RTT per query from local machine).
+- \*\* Live `v2-calibrated` telemetry revealed HTTP `429 RESOURCE_EXHAUSTED` from `gemini-3.8-flash` bypassing the `503`-only cooldown; `isCircuitBreakerGeminiError()` now trips the 60s circuit breaker on both `503` and `429`.
 
 ---
 
