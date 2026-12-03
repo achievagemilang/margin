@@ -21,6 +21,24 @@ export const ingestWorkflowPayloadSchema = z.object({
 
 export type IngestWorkflowPayload = z.infer<typeof ingestWorkflowPayloadSchema>;
 
+export const evalWorkflowCellSchema = z.object({
+  evalRunId: z.string().uuid(),
+  executionMode: z.enum(["workflow", "agent"]),
+  retrievalMode: z.enum(["hybrid", "vector", "fts"]),
+});
+
+export const evalWorkflowPayloadSchema = z.object({
+  workspaceId: z.string().min(1).max(80),
+  label: z.string().trim().min(1).max(80),
+  actor: z.string().trim().min(1).max(80),
+  auditWorkspaceId: z.string().trim().min(1).max(80),
+  concurrency: z.number().int().min(1).max(2).default(2),
+  cells: z.array(evalWorkflowCellSchema).min(1).max(6),
+});
+
+export type EvalWorkflowCell = z.infer<typeof evalWorkflowCellSchema>;
+export type EvalWorkflowPayload = z.infer<typeof evalWorkflowPayloadSchema>;
+
 /**
  * Returns true only for local development when QSTASH_DEV is explicitly enabled.
  * Always returns false in Vercel production (`VERCEL_ENV === "production"`) so
@@ -173,5 +191,24 @@ export async function triggerIngestWorkflow(
     url: workflowUrl,
     body: validated,
     retries: 2,
+  });
+}
+
+export async function triggerEvalWorkflow(
+  payload: EvalWorkflowPayload,
+  request?: Request,
+): Promise<{ workflowRunId: string }> {
+  const validated = evalWorkflowPayloadSchema.parse(payload);
+  if (isQstashDevMode()) {
+    await startDevServer();
+  }
+  const client = getWorkflowClient();
+  const baseUrl = getWorkflowBaseUrl(request);
+  const workflowUrl = `${baseUrl}/api/workflows/eval`;
+
+  return client.trigger({
+    url: workflowUrl,
+    body: validated,
+    retries: 3,
   });
 }
