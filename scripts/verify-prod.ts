@@ -201,6 +201,34 @@ async function main(): Promise<void> {
     return `HTTP ${resp.status}`;
   });
 
+  await runCheck(results, "Unsigned POST /api/workflows/eval -> 401/403", async () => {
+    const resp = await fetch(`${baseUrl}/api/workflows/eval`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workspaceId: "eval",
+        label: "unsigned-probe",
+        actor: "admin",
+        auditWorkspaceId: "default",
+        concurrency: 2,
+        cells: [
+          {
+            evalRunId: "00000000-0000-4000-8000-000000000000",
+            executionMode: "workflow",
+            retrievalMode: "hybrid",
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (resp.status !== 401 && resp.status !== 403) {
+      throw new Error(
+        `Expected HTTP 401 or 403 (strict QStash signature enforcement), received HTTP ${resp.status}`,
+      );
+    }
+    return `HTTP ${resp.status}`;
+  });
+
   await runCheck(results, "Invalid GitHub HMAC POST /api/webhooks/github -> 401", async () => {
     const body = JSON.stringify({ zen: "Invalid signature probe" });
     const resp = await fetch(`${baseUrl}/api/webhooks/github`, {

@@ -1,10 +1,15 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { ExecutionMode } from "@/lib/ask/sse";
 import type { EvalCaseType } from "@/lib/eval/fixtures";
-import type { EvalCaseGrade, EvalSliceMetrics, EvalSummaryMetrics } from "@/lib/eval/runner";
+import type {
+  EvalCaseGrade,
+  EvalRunStatus,
+  EvalSliceMetrics,
+  EvalSummaryMetrics,
+} from "@/lib/eval/runner";
 import type { AccessLevel, RetrievalMode } from "@/lib/retrieval";
 
 import { useAuth } from "../auth-context";
@@ -64,12 +69,32 @@ interface EvalRunItem {
   executionMode: ExecutionMode;
   retrievalMode: RetrievalMode;
   refusalThreshold: number;
+  status?: EvalRunStatus;
   totalCases: number;
+  completedCases?: number;
   fallbackCount: number;
+  workflowRunId?: string | null;
   summaryMetrics: EvalSummaryMetrics;
   sliceMetrics: Record<EvalCaseType, EvalSliceMetrics>;
   caseResults?: EvalCaseGrade[];
   createdAt: string;
+  updatedAt?: string;
+}
+
+interface ActiveEvalRunItem {
+  id: string;
+  workspaceId: string;
+  label: string;
+  executionMode: ExecutionMode;
+  retrievalMode: RetrievalMode;
+  refusalThreshold: number;
+  status: EvalRunStatus;
+  totalCases: number;
+  completedCases: number;
+  workflowRunId: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 interface AuditLogItem {
@@ -200,6 +225,7 @@ export function EvalWorkspace() {
 
   // Golden Eval Runs
   const [evalRuns, setEvalRuns] = useState<EvalRunItem[]>([]);
+  const [activeRuns, setActiveRuns] = useState<ActiveEvalRunItem[]>([]);
   const [evalLoading, setEvalLoading] = useState(true);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [baselineLabel, setBaselineLabel] = useState<string>("");
@@ -209,6 +235,12 @@ export function EvalWorkspace() {
   const [isRunningEval, setIsRunningEval] = useState(false);
   const [evalProgress, setEvalProgress] = useState<string | null>(null);
   const [evalError, setEvalError] = useState<string | null>(null);
+  const prevCompletedCountRef = useRef<number>(0);
+
+  const hasInFlightEval = useMemo(
+    () => activeRuns.some((r) => r.status === "QUEUED" || r.status === "RUNNING"),
+    [activeRuns],
+  );
 
   // Audit Logs (Admin-Only)
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
@@ -281,16 +313,55 @@ export function EvalWorkspace() {
     };
   }, [apiFetch, traceModeFilter, isAdmin, workspaceId]);
 
+  const loadEvalRuns = useCallback(
+    async (options?: { refreshTracesOnNewCompletion?: boolean }) => {
+      try {
+        const response = await apiFetch("/api/eval/runs?limit=50", { cache: "no-store" });
+        if (!response.ok) return;
+        const body = (await response.json()) as {
+          runs?: EvalRunItem[];
+          activeRuns?: ActiveEvalRunItem[];
+        };
+        const runs = body.runs ?? [];
+        const active = body.activeRuns ?? [];
+
+        const prevCount = prevCompletedCountRef.current;
+        prevCompletedCountRef.current = runs.length;
+
+        setEvalRuns(runs);
+        setActiveRuns(active);
+        setSelectedRunId((prev) =>
+          prev && runs.some((r) => r.id === prev) ? prev : (runs[0]?.id ?? null),
+        );
+
+        if (options?.refreshTracesOnNewCompletion && runs.length > prevCount && prevCount > 0) {
+          void loadTraces();
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        setEvalLoading(false);
+      }
+    },
+    [apiFetch, loadTraces],
+  );
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
         const response = await apiFetch("/api/eval/runs?limit=50", { cache: "no-store" });
         if (!response.ok || cancelled) return;
-        const body = (await response.json()) as { runs?: EvalRunItem[] };
+        const body = (await response.json()) as {
+          runs?: EvalRunItem[];
+          activeRuns?: ActiveEvalRunItem[];
+        };
         if (cancelled) return;
         const runs = body.runs ?? [];
+        const active = body.activeRuns ?? [];
+        prevCompletedCountRef.current = runs.length;
         setEvalRuns(runs);
+        setActiveRuns(active);
         setSelectedRunId((prev) =>
           prev && runs.some((r) => r.id === prev) ? prev : (runs[0]?.id ?? null),
         );
@@ -304,6 +375,16 @@ export function EvalWorkspace() {
       cancelled = true;
     };
   }, [apiFetch, isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin || !hasInFlightEval) return;
+    const timer = setInterval(() => {
+      void loadEvalRuns({ refreshTracesOnNewCompletion: true });
+    }, 5_000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [isAdmin, hasInFlightEval, loadEvalRuns]);
 
   useEffect(() => {
     if (activeTab !== "audit" || !isAdmin) return;
@@ -367,47 +448,57 @@ export function EvalWorkspace() {
   }
 
   async function handleRunGoldenEval() {
-    if (!isAdmin || isRunningEval || selectedCells.length === 0) return;
+    if (!isAdmin || isRunningEval || hasInFlightEval || selectedCells.length === 0) return;
 
     setIsRunningEval(true);
     setEvalError(null);
+    setEvalProgress(null);
 
     try {
       const cellsToRun = MATRIX_CELLS.filter((c) => selectedCells.includes(c.key));
-      for (let idx = 0; idx < cellsToRun.length; idx += 1) {
-        const cell = cellsToRun[idx];
-        setEvalProgress(`Running cell ${idx + 1}/${cellsToRun.length}: ${cell.label}…`);
+      const label = runLabelInput.trim() || "ui-run";
 
-        const response = await apiFetch("/api/eval/run", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+      const response = await apiFetch("/api/eval/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          cells: cellsToRun.map((cell) => ({
             executionMode: cell.executionMode,
             retrievalMode: cell.retrievalMode,
-            label: runLabelInput.trim() || "ui-run",
-            concurrency: 2,
-          }),
-        });
+          })),
+          label,
+          concurrency: 2,
+        }),
+      });
 
-        const body = (await response.json()) as {
-          run?: EvalRunItem;
-          error?: { message?: string };
-        };
+      const body = (await response.json()) as {
+        workflowRunId?: string;
+        runs?: ActiveEvalRunItem[];
+        error?: { code?: string; message?: string };
+      };
 
-        if (!response.ok || !body.run) {
-          setEvalError(body.error?.message ?? `Eval failed on ${cell.label} (HTTP ${response.status}).`);
-          break;
+      if (!response.ok || !Array.isArray(body.runs)) {
+        setEvalError(
+          body.error?.message ?? `Failed to enqueue Golden Eval (HTTP ${response.status}).`,
+        );
+        if (response.status === 409) {
+          await loadEvalRuns();
         }
-
-        setEvalRuns((prev) => [body.run!, ...prev]);
-        setSelectedRunId(body.run.id);
+        return;
       }
-      await loadTraces();
+
+      setActiveRuns((prev) => [
+        ...body.runs!,
+        ...prev.filter((item) => !body.runs!.some((next) => next.id === item.id)),
+      ]);
+      setEvalProgress(
+        `Enqueued ${body.runs.length} matrix cell(s) under "${label}" via Upstash Workflow. Safe to refresh or close this tab — results stream in automatically.`,
+      );
+      await loadEvalRuns();
     } catch {
-      setEvalError("Network error while running Golden Eval.");
+      setEvalError("Network error while enqueueing Golden Eval.");
     } finally {
       setIsRunningEval(false);
-      setEvalProgress(null);
     }
   }
 
@@ -607,7 +698,8 @@ export function EvalWorkspace() {
                   Run Golden Eval (Isolated <code className="text-stone-950">eval</code> Workspace)
                 </h2>
                 <p className="mt-0.5 text-xs text-stone-500">
-                  Runs 1 matrix cell per HTTP request (60s serverless-safe). Multi-cell selections execute sequentially.
+                  Runs selected matrix cells asynchronously via Upstash Workflow with per-batch
+                  checkpointing and Gemini RPM cooldowns. Safe to close or refresh this tab.
                 </p>
               </div>
               {!isAdmin && <StatusBadge label="Admin Required to Trigger" tone="amber" />}
@@ -620,9 +712,9 @@ export function EvalWorkspace() {
                   <button
                     key={cell.key}
                     type="button"
-                    disabled={isRunningEval}
+                    disabled={isRunningEval || hasInFlightEval}
                     onClick={() => toggleCell(cell.key)}
-                    className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-55 ${
                       checked
                         ? "border-stone-900 bg-stone-900 text-white"
                         : "border-stone-200 bg-[#FAF9F6] text-stone-700 hover:border-stone-400"
@@ -637,23 +729,28 @@ export function EvalWorkspace() {
                 type="text"
                 aria-label="Eval run label"
                 value={runLabelInput}
+                disabled={isRunningEval || hasInFlightEval}
                 onChange={(e) => setRunLabelInput(e.target.value)}
                 placeholder="label (e.g. v1-baseline)"
-                className="ml-auto w-40 rounded-md border border-stone-200 bg-[#FAF9F6] px-2.5 py-1.5 font-mono text-xs text-stone-900 focus:border-stone-900 focus:outline-none"
+                className="ml-auto w-40 rounded-md border border-stone-200 bg-[#FAF9F6] px-2.5 py-1.5 font-mono text-xs text-stone-900 focus:border-stone-900 focus:outline-none disabled:opacity-55"
               />
 
               <button
                 type="button"
-                disabled={!isAdmin || isRunningEval}
+                disabled={!isAdmin || isRunningEval || hasInFlightEval}
                 onClick={() => void handleRunGoldenEval()}
                 className="rounded-md bg-emerald-800 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-emerald-900 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
               >
-                {isRunningEval ? "Running…" : "Run Golden Eval"}
+                {isRunningEval
+                  ? "Queueing…"
+                  : hasInFlightEval
+                    ? "Eval Running…"
+                    : "Run Golden Eval"}
               </button>
             </div>
 
             {evalProgress && (
-              <p className="font-mono text-xs text-amber-800">{evalProgress}</p>
+              <p className="font-mono text-xs text-emerald-800">{evalProgress}</p>
             )}
             {evalError && (
               <div
@@ -661,6 +758,88 @@ export function EvalWorkspace() {
                 className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
               >
                 {evalError}
+              </div>
+            )}
+
+            {isAdmin && activeRuns.length > 0 && (
+              <div className="rounded-md border border-stone-200 bg-[#FAF9F6] p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-stone-800">
+                      Background Eval Jobs (Upstash Workflow)
+                    </span>
+                    {hasInFlightEval && (
+                      <StatusBadge label="Polling Every 5s · Paced for 15 RPM" tone="amber" />
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void loadEvalRuns({ refreshTracesOnNewCompletion: true })}
+                    className="rounded border border-stone-200 bg-white px-2 py-0.5 font-mono text-[11px] text-stone-700 hover:bg-stone-100 cursor-pointer"
+                  >
+                    Refresh
+                  </button>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {activeRuns.map((job) => {
+                    const cellLabel =
+                      MATRIX_CELLS.find(
+                        (c) =>
+                          c.executionMode === job.executionMode &&
+                          c.retrievalMode === job.retrievalMode,
+                      )?.label ?? `${job.executionMode} + ${job.retrievalMode}`;
+                    const pct =
+                      job.totalCases > 0
+                        ? Math.min(100, Math.round((job.completedCases / job.totalCases) * 100))
+                        : 0;
+
+                    return (
+                      <div
+                        key={job.id}
+                        className="rounded-md border border-stone-200 bg-white p-2.5 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="truncate text-xs font-semibold text-stone-950">
+                              {cellLabel}
+                            </span>
+                            <StatusBadge label={job.label} tone="stone" />
+                          </div>
+                          <StatusBadge label={job.status} tone={toneForStatus(job.status)} />
+                        </div>
+
+                        <div className="flex items-center justify-between font-mono text-[11px] text-stone-600 tabular-nums">
+                          <span>
+                            {job.completedCases} / {job.totalCases} cases ({pct}%)
+                          </span>
+                          <span className="text-stone-400">
+                            {new Date(job.updatedAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              job.status === "FAILED"
+                                ? "bg-rose-500"
+                                : job.status === "RUNNING"
+                                  ? "bg-amber-500"
+                                  : "bg-stone-300"
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+
+                        {job.errorMessage && (
+                          <p className="text-[11px] text-rose-800 break-words">
+                            {job.errorMessage}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </section>

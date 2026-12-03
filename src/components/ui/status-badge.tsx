@@ -30,11 +30,13 @@ export function toneForStatus(status: string): BadgeTone {
   switch (status.toUpperCase()) {
     case "INDEXED":
     case "APPROVED":
+    case "COMPLETED":
     case "OK":
     case "PASS":
       return "emerald";
     case "PENDING":
     case "PENDING_APPROVAL":
+    case "QUEUED":
     case "FETCHING":
     case "CHUNKING":
     case "EMBEDDING":
