@@ -71,6 +71,11 @@ const REQUIRED_COLUMNS: ReadonlyArray<{ table: string; column: string }> = [
   { table: "query_traces", column: "access_level" },
   { table: "query_traces", column: "model" },
   { table: "query_traces", column: "fallback_used" },
+  { table: "eval_runs", column: "status" },
+  { table: "eval_runs", column: "completed_cases" },
+  { table: "eval_runs", column: "workflow_run_id" },
+  { table: "eval_runs", column: "error_message" },
+  { table: "eval_runs", column: "updated_at" },
 ];
 
 const REQUIRED_INDEXES = [
@@ -89,6 +94,7 @@ const REQUIRED_INDEXES = [
   "idx_audit_logs_workspace_created",
   "idx_eval_cases_workspace_type",
   "idx_eval_runs_workspace_created",
+  "idx_eval_runs_workspace_status_created",
 ] as const;
 
 async function main(): Promise<void> {

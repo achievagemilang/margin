@@ -88,6 +88,12 @@ export interface EvalSummaryMetrics {
   };
 }
 
+export type EvalRunStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED";
+
+export const DEFAULT_EVAL_WORKFLOW_BATCH_SIZE = 9;
+export const DEFAULT_EVAL_AGENT_BATCH_SIZE = 4;
+export const DEFAULT_EVAL_WORKFLOW_COOLDOWN_SECONDS = 65;
+
 export interface EvalRunRecord {
   id: string;
   workspaceId: string;
@@ -95,12 +101,40 @@ export interface EvalRunRecord {
   executionMode: ExecutionMode;
   retrievalMode: RetrievalMode;
   refusalThreshold: number;
+  status: EvalRunStatus;
   totalCases: number;
+  completedCases: number;
   fallbackCount: number;
+  workflowRunId?: string | null;
+  errorMessage?: string | null;
   summaryMetrics: EvalSummaryMetrics;
   sliceMetrics: Record<EvalCaseType, EvalSliceMetrics>;
   caseResults?: EvalCaseGrade[];
   createdAt: string;
+  updatedAt?: string;
+}
+
+export function getEvalBatchSize(executionMode: ExecutionMode): number {
+  const envKey =
+    executionMode === "agent" ? "EVAL_AGENT_BATCH_SIZE" : "EVAL_WORKFLOW_BATCH_SIZE";
+  const fallback =
+    executionMode === "agent"
+      ? DEFAULT_EVAL_AGENT_BATCH_SIZE
+      : DEFAULT_EVAL_WORKFLOW_BATCH_SIZE;
+  const maxVal = executionMode === "agent" ? 10 : 18;
+  const raw = process.env[envKey]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  return Math.min(maxVal, parsed);
+}
+
+export function getEvalWorkflowCooldownSeconds(): number {
+  const raw = process.env.EVAL_WORKFLOW_COOLDOWN_SECONDS?.trim();
+  if (!raw) return DEFAULT_EVAL_WORKFLOW_COOLDOWN_SECONDS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_EVAL_WORKFLOW_COOLDOWN_SECONDS;
+  return Math.min(180, parsed);
 }
 
 export interface RunEvalMatrixCellParams {
@@ -283,7 +317,7 @@ function gradeCaseResult(evalCase: EvalCaseRow, summary: AskRunSummary): EvalCas
   };
 }
 
-async function runWithConcurrency<T, R>(
+export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   interCaseDelayMs: number,
@@ -308,7 +342,96 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
-function aggregateMetrics(
+export function mergeEvalCaseResults(
+  existing: readonly EvalCaseGrade[],
+  incoming: readonly EvalCaseGrade[],
+  orderedCaseIds?: readonly string[],
+): EvalCaseGrade[] {
+  const byId = new Map<string, EvalCaseGrade>();
+  for (const item of existing) {
+    if (item && typeof item.caseId === "string") {
+      byId.set(item.caseId, item);
+    }
+  }
+  for (const item of incoming) {
+    if (item && typeof item.caseId === "string") {
+      byId.set(item.caseId, item);
+    }
+  }
+
+  if (!orderedCaseIds || orderedCaseIds.length === 0) {
+    return Array.from(byId.values());
+  }
+
+  const ordered: EvalCaseGrade[] = [];
+  const seen = new Set<string>();
+  for (const id of orderedCaseIds) {
+    const match = byId.get(id);
+    if (match) {
+      ordered.push(match);
+      seen.add(id);
+    }
+  }
+  for (const [id, grade] of byId.entries()) {
+    if (!seen.has(id)) {
+      ordered.push(grade);
+    }
+  }
+  return ordered;
+}
+
+export async function loadEvalCases(
+  workspaceId: string = EVAL_WORKSPACE_ID,
+): Promise<EvalCaseRow[]> {
+  const casesResult = await query<EvalCaseRow>(
+    `
+      SELECT
+        id, workspace_id, access_level, case_type, question,
+        expected_source_id, expected_tool, should_refuse
+      FROM eval_cases
+      WHERE workspace_id = $1
+      ORDER BY case_type ASC, id ASC
+    `,
+    [workspaceId],
+  );
+  return casesResult.rows;
+}
+
+export async function executeSingleEvalCase(params: {
+  evalCase: EvalCaseRow;
+  executionMode: ExecutionMode;
+  retrievalMode: RetrievalMode;
+}): Promise<{ grade: EvalCaseGrade; llmCallsUsed: number }> {
+  const auth = buildCaseAuthContext(params.evalCase);
+  const summary: AskRunSummary =
+    params.executionMode === "agent"
+      ? await runAgentAsk({
+          auth,
+          queryText: params.evalCase.question,
+          retrievalMode: params.retrievalMode,
+          emit: noopEmit,
+        })
+      : await runWorkflowAsk({
+          auth,
+          queryText: params.evalCase.question,
+          retrievalMode: params.retrievalMode,
+          emit: noopEmit,
+        });
+
+  const llmCallsUsed =
+    params.executionMode === "agent"
+      ? Math.max(1, summary.stepCount)
+      : summary.refused && summary.modelUsed === null && summary.metrics.outputTokens === 0
+        ? 0
+        : 1;
+
+  return {
+    grade: gradeCaseResult(params.evalCase, summary),
+    llmCallsUsed,
+  };
+}
+
+export function aggregateEvalGrades(
   grades: readonly EvalCaseGrade[],
   executionMode: ExecutionMode,
 ): {
@@ -444,19 +567,7 @@ export async function runEvalMatrixCell(
     await ensureEvalCorpusSeeded();
   }
 
-  const casesResult = await query<EvalCaseRow>(
-    `
-      SELECT
-        id, workspace_id, access_level, case_type, question,
-        expected_source_id, expected_tool, should_refuse
-      FROM eval_cases
-      WHERE workspace_id = $1
-      ORDER BY case_type ASC, id ASC
-    `,
-    [workspaceId],
-  );
-
-  const evalCases = casesResult.rows;
+  const evalCases = await loadEvalCases(workspaceId);
   if (evalCases.length === 0) {
     throw new Error(`No eval_cases found in workspace '${workspaceId}'.`);
   }
@@ -473,30 +584,16 @@ export async function runEvalMatrixCell(
     concurrency,
     interCaseDelayMs,
     async (evalCase) => {
-      const auth = buildCaseAuthContext(evalCase);
-
-      const executeCase = async (): Promise<AskRunSummary> => {
-        return params.executionMode === "agent"
-          ? runAgentAsk({
-              auth,
-              queryText: evalCase.question,
-              retrievalMode: params.retrievalMode,
-              emit: noopEmit,
-            })
-          : runWorkflowAsk({
-              auth,
-              queryText: evalCase.question,
-              retrievalMode: params.retrievalMode,
-              emit: noopEmit,
-            });
-      };
-
       let lastErr: unknown;
       const maxQuotaAttempts = allowQuotaRetryWait ? 4 : 1;
       for (let attempt = 1; attempt <= maxQuotaAttempts; attempt += 1) {
         try {
-          const summary = await executeCase();
-          return gradeCaseResult(evalCase, summary);
+          const { grade } = await executeSingleEvalCase({
+            evalCase,
+            executionMode: params.executionMode,
+            retrievalMode: params.retrievalMode,
+          });
+          return grade;
         } catch (error) {
           lastErr = error;
           if (allowQuotaRetryWait && attempt < maxQuotaAttempts) {
@@ -524,7 +621,7 @@ export async function runEvalMatrixCell(
     },
   );
 
-  const { summaryMetrics, sliceMetrics, fallbackCount } = aggregateMetrics(
+  const { summaryMetrics, sliceMetrics, fallbackCount } = aggregateEvalGrades(
     grades,
     params.executionMode,
   );
@@ -532,6 +629,7 @@ export async function runEvalMatrixCell(
   const insertRes = await query<{
     id: string;
     created_at: string;
+    updated_at: string;
   }>(
     `
       INSERT INTO eval_runs (
@@ -540,14 +638,16 @@ export async function runEvalMatrixCell(
         execution_mode,
         retrieval_mode,
         refusal_threshold,
+        status,
         total_cases,
+        completed_cases,
         fallback_count,
         summary_metrics,
         slice_metrics,
         case_results
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb)
-      RETURNING id, created_at
+      VALUES ($1, $2, $3, $4, $5, 'COMPLETED', $6, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb)
+      RETURNING id, created_at, updated_at
     `,
     [
       workspaceId,
@@ -570,11 +670,14 @@ export async function runEvalMatrixCell(
     executionMode: params.executionMode,
     retrievalMode: params.retrievalMode,
     refusalThreshold,
+    status: "COMPLETED",
     totalCases: grades.length,
+    completedCases: grades.length,
     fallbackCount,
     summaryMetrics,
     sliceMetrics,
     caseResults: grades,
     createdAt: insertRes.rows[0].created_at,
+    updatedAt: insertRes.rows[0].updated_at,
   };
 }

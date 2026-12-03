@@ -316,7 +316,9 @@ async function main(): Promise<void> {
         execution_mode: ExecutionMode;
         retrieval_mode: RetrievalMode;
         refusal_threshold: number;
+        status: "COMPLETED";
         total_cases: number;
+        completed_cases: number;
         fallback_count: number;
         summary_metrics: EvalSummaryMetrics;
         slice_metrics: Record<EvalCaseType, EvalSliceMetrics>;
@@ -326,13 +328,14 @@ async function main(): Promise<void> {
         `
           SELECT
             id, workspace_id, label, execution_mode, retrieval_mode,
-            refusal_threshold, total_cases, fallback_count,
+            refusal_threshold, status, total_cases, completed_cases, fallback_count,
             summary_metrics, slice_metrics, case_results, created_at
           FROM eval_runs
           WHERE workspace_id = $1
             AND label = $2
             AND execution_mode = $3
             AND retrieval_mode = $4
+            AND status = 'COMPLETED'
           ORDER BY created_at DESC
           LIMIT 1
         `,
@@ -347,7 +350,9 @@ async function main(): Promise<void> {
           executionMode: row.execution_mode,
           retrievalMode: row.retrieval_mode,
           refusalThreshold: Number(row.refusal_threshold),
+          status: row.status ?? "COMPLETED",
           totalCases: Number(row.total_cases),
+          completedCases: Number(row.completed_cases ?? row.total_cases),
           fallbackCount: Number(row.fallback_count),
           summaryMetrics: row.summary_metrics,
           sliceMetrics: row.slice_metrics,

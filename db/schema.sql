@@ -201,13 +201,21 @@ CREATE TABLE IF NOT EXISTS eval_runs (
   execution_mode TEXT NOT NULL CHECK (execution_mode IN ('workflow', 'agent')),
   retrieval_mode TEXT NOT NULL CHECK (retrieval_mode IN ('hybrid', 'vector', 'fts')),
   refusal_threshold DOUBLE PRECISION NOT NULL,
+  status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
   total_cases INTEGER NOT NULL DEFAULT 0,
+  completed_cases INTEGER NOT NULL DEFAULT 0,
   fallback_count INTEGER NOT NULL DEFAULT 0,
+  workflow_run_id TEXT,
+  error_message TEXT,
   summary_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
   slice_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
   case_results JSONB NOT NULL DEFAULT '[]'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_eval_runs_workspace_created
   ON eval_runs (workspace_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_workspace_status_created
+  ON eval_runs (workspace_id, status, created_at DESC);

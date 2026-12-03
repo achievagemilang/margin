@@ -32,6 +32,76 @@ export function jsonError(
   );
 }
 
+function extractErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string") {
+    return (error as { message: string }).message;
+  }
+  return "";
+}
+
+function extractRetryAfterSeconds(message: string, fallbackSeconds: number): number {
+  const retryInMatch = /retry in\s+([0-9]+(?:\.[0-9]+)?)s/i.exec(message);
+  if (retryInMatch) {
+    return Math.min(120, Math.max(10, Math.ceil(Number(retryInMatch[1]))));
+  }
+  const jsonDelayMatch = /"retryDelay"\s*:\s*"([0-9]+)s"/i.exec(message);
+  if (jsonDelayMatch) {
+    return Math.min(120, Math.max(10, Number(jsonDelayMatch[1])));
+  }
+  return fallbackSeconds;
+}
+
+/**
+ * Produces a safe, user-facing summary for upstream Gemini quota/availability errors
+ * without leaking raw SDK stack traces or internal payloads.
+ */
+export function classifyUpstreamAiError(error: unknown): {
+  status: 429 | 503;
+  code: "UPSTREAM_RATE_LIMITED" | "UPSTREAM_UNAVAILABLE";
+  message: string;
+  retryAfterSeconds: number;
+} | null {
+  if (!error || typeof error !== "object") {
+    return null;
+  }
+
+  const status = (error as { status?: unknown }).status;
+  const message = extractErrorMessage(error);
+
+  const is429 =
+    status === 429 ||
+    message.includes("RESOURCE_EXHAUSTED") ||
+    message.includes('"code":429');
+  if (is429) {
+    const retryAfterSeconds = extractRetryAfterSeconds(message, 60);
+    return {
+      status: 429,
+      code: "UPSTREAM_RATE_LIMITED",
+      message: `Upstream Gemini rate limit reached. Please wait ~${retryAfterSeconds}s and retry.`,
+      retryAfterSeconds,
+    };
+  }
+
+  const is503 =
+    status === 503 ||
+    message.includes("UNAVAILABLE") ||
+    message.includes('"code":503');
+  if (is503) {
+    const retryAfterSeconds = extractRetryAfterSeconds(message, 15);
+    return {
+      status: 503,
+      code: "UPSTREAM_UNAVAILABLE",
+      message: `Upstream Gemini service is temporarily unavailable. Please retry in ~${retryAfterSeconds}s.`,
+      retryAfterSeconds,
+    };
+  }
+
+  return null;
+}
+
 export function handleRouteError(error: unknown, contextLabel?: string): NextResponse {
   if (
     error &&
@@ -55,6 +125,19 @@ export function handleRouteError(error: unknown, contextLabel?: string): NextRes
       })
       .join("; ");
     return jsonError(400, "VALIDATION_ERROR", summary || "Invalid request payload.");
+  }
+
+  const upstreamAiError = classifyUpstreamAiError(error);
+  if (upstreamAiError) {
+    console.warn(
+      contextLabel
+        ? `[${contextLabel}] Upstream AI error (${upstreamAiError.status} ${upstreamAiError.code}):`
+        : `[API] Upstream AI error (${upstreamAiError.status} ${upstreamAiError.code}):`,
+      extractErrorMessage(error).slice(0, 400),
+    );
+    return jsonError(upstreamAiError.status, upstreamAiError.code, upstreamAiError.message, {
+      "Retry-After": String(upstreamAiError.retryAfterSeconds),
+    });
   }
 
   console.error(contextLabel ? `[${contextLabel}] Unhandled error:` : "[API] Unhandled error:", error);
